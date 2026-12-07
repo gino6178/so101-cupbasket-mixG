@@ -1,0 +1,33 @@
+--- a/sim/vla/convert_to_lerobot.py
++++ b/sim/vla/convert_to_lerobot.py
+@@ -55,8 +55,10 @@
+     except ImportError:
+         from lerobot.datasets.lerobot_dataset import LeRobotDataset
+     kind = "video" if a.video else "image"
++    _z0 = np.load(files[0], allow_pickle=True)  # nvcomp-hires: the top image size of this batch (320 x 180 or hi-res)
++    _tw, _th = Image.open(io.BytesIO(_z0["jpeg_top"][0])).size
+     feats = {
+-        "observation.images.top": {"dtype": kind, "shape": (180, 320, 3), "names": ["height", "width", "channel"]},
++        "observation.images.top": {"dtype": kind, "shape": (_th, _tw, 3), "names": ["height", "width", "channel"]},
+         "observation.images.wrist_left": {"dtype": kind, "shape": (168, 224, 3), "names": ["height", "width", "channel"]},
+         "observation.images.wrist_right": {"dtype": kind, "shape": (168, 224, 3), "names": ["height", "width", "channel"]},
+         "observation.state": {"dtype": "float32", "shape": (dim,), "names": ["state"]},
+--- a/sim/vla/merge_lerobot.py
++++ b/sim/vla/merge_lerobot.py
+@@ -40,6 +40,7 @@
+     ap.add_argument("--parts", default="so101_cupbasket_sim_p*")
+     ap.add_argument("--out", default="so101_cupbasket_sim")
+     ap.add_argument("--move", action="store_true")
++    ap.add_argument("--link", action="store_true")  # nvcomp-hires: hard-link the videos (no extra disk)
+     a = ap.parse_args()
+     root = os.path.expanduser(a.root)
+     parts = sorted(glob.glob(os.path.join(root, a.parts)), key=lambda p: int(p.rsplit("_p", 1)[-1]))
+@@ -75,7 +76,7 @@
+                 vs = os.path.join(part, info["video_path"].format(episode_chunk=e // info["chunks_size"], video_key=k, episode_index=e))
+                 vd = os.path.join(out, info0["video_path"].format(episode_chunk=ne // cs, video_key=k, episode_index=ne))
+                 os.makedirs(os.path.dirname(vd), exist_ok=True)
+-                (shutil.move if a.move else shutil.copy2)(vs, vd)
++                (os.link if a.link else shutil.move if a.move else shutil.copy2)(os.path.realpath(vs) if a.link else vs, vd)
+             eps_out.append({**ep, "episode_index": ne})
+             st = pstats[e]
+             st["episode_index"] = col_stats(cols["episode_index"].to_numpy())

@@ -1,3 +1,4 @@
 *.tar
 *.tar.part*
 5999/
+__pycache__/
