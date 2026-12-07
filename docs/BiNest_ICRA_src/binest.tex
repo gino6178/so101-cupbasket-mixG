@@ -1,0 +1,912 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{xeCJK}
+\setmainfont{Times New Roman}
+\setCJKmainfont[BoldFont={Microsoft JhengHei Bold},ItalicFont={DFKai-SB}]{PMingLiU}
+\setCJKsansfont{Microsoft JhengHei}
+\usepackage{algorithm}\usepackage[noend]{algpseudocode}\usepackage{booktabs,graphicx,tikz,array,multirow}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\usepackage[hidelinks]{hyperref}
+\renewcommand{\figurename}{圖}
+\renewcommand{\tablename}{表}
+\renewcommand{\refname}{參考文獻}
+\renewcommand{\abstractname}{摘要}
+\renewcommand{\IEEEkeywordsname}{關鍵詞}
+\floatname{algorithm}{演算法}
+\algrenewcommand\algorithmicrequire{\textbf{輸入：}}
+\algrenewcommand\algorithmicensure{\textbf{輸出：}}
+\algrenewcommand\algorithmicif{\textbf{若}}
+\algrenewcommand\algorithmicthen{\textbf{則}}
+\algrenewcommand\algorithmicelse{\textbf{否則}}
+\algrenewcommand\algorithmicfor{\textbf{對}}
+\algrenewcommand\algorithmicdo{\textbf{執行}}
+\algrenewcommand\algorithmicwhile{\textbf{當}}
+\algrenewcommand\algorithmicrepeat{\textbf{重複}}
+\algrenewcommand\algorithmicuntil{\textbf{直到}}
+\algrenewcommand\algorithmicreturn{\textbf{回傳}}
+\algrenewcommand\algorithmicend{\textbf{結束}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\T}{^{\top}}
+\newcommand{\sat}{\operatorname{sat}}
+\newcommand{\argmin}{\operatorname*{arg\,min}}
+\newcommand{\hx}[1]{[#1]_{\times}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\tikzset{bx/.style={draw,rounded corners=1.5pt,align=center,font=\scriptsize,inner sep=2.5pt,minimum height=10.5mm},
+ ar/.style={-{Stealth[length=1.6mm]},line width=0.45pt}}
+\sloppy
+\begin{document}
+\title{BiNest：語言驅動之雙臂杯碗整理\\[1mm]{\LARGE 以時空協調老師、接管式模仿學習與實機校準模擬\\訓練之視覺語言動作模型}}
+\author{\IEEEauthorblockN{BiNest 團隊}\IEEEauthorblockA{成果報告，2026 年 12 月}}
+\maketitle
+
+\begin{abstract}\mdseries
+本文提出 BiNest：以兩隻安裝於直線滑軌的五軸 SO-ARM101 手臂，依自然語言指令把杯與碗放入指定籃子並套疊的系統。此任務要求毫米級的套疊精度、兩臂在共用空間中的同時作業，以及對任意擺放的適應。BiNest 以單一視覺語言動作模型（pi0.5）端到端輸出兩臂動作，其訓練資料全部由 Isaac Lab 中的自動化流程產生：（一）具完整狀態的老師規劃器，包含五軸手臂的緣夾抓取位姿最佳化、零空間扶正、閉迴路套疊，以及以優先權時空規劃為基礎的雙臂協調器；（二）讓學生在模擬中執行並由老師接管的修正資料蒐集；（三）以少量實機示範辨識相機外參、桌面擺放、物件幾何與色彩的模擬校準。在固定 320 回合的評估中，BiNest 的成功率為 0.847（基準 0.722），成功回合的平均完成時間由 46.2 秒降為 37.1 秒，雙臂回合的互碰比例為 2.5\%。時空協調器相對於輪流作業把老師的完成時間縮短 35\% 而互碰維持為零；閉迴路套疊把杯套杯的示範成功率由 0.58 提高到 0.94。校準後的模擬與實機畫面可逐格重疊，重投影誤差 2.7 像素；混入 6 個實機示範後，模型在實機觀測上與規劃器的夾取時機一致率由 1/19 提高到 19/19。
+\end{abstract}
+\begin{IEEEkeywords}\mdseries
+雙臂操作、視覺語言動作模型、模仿學習、多臂運動協調、控制障礙函數、模擬到實機
+\end{IEEEkeywords}
+
+\section{緒論}
+依人的指示把散落的器皿收進指定容器並疊放整齊，是餐廳收桌、居家整理與倉儲揀貨共有的基本動作。本文處理其桌面版本：桌上有三個開口籃子、三個杯子與三個碗，位置與朝向皆不固定；使用者以一句話指定至多兩組（物件，籃子）配對，系統以兩隻 SO-ARM101 手臂完成，放入同一籃的同類物件必須套疊。
+
+此任務有四個技術難點。第一，\textbf{精度}：杯底必須落在下方杯口中心 4.5 mm 以內，而被夾住杯緣的容器會繞夾點擺動。第二，\textbf{共用空間}：兩臂面對面且共用籃子上方的空間，輪流作業使完成時間倍增，同時作業則必須避免互碰與互等。第三，\textbf{欠驅動}：SO-ARM101 只有五個旋轉關節，無法達到任意末端姿態。第四，\textbf{資料來源}：訓練資料幾乎只能來自模擬，模擬與實機在幾何與外觀上的差異會使策略在實機失效。
+
+本文的貢獻如下。
+\begin{itemize}
+\item 一個針對五軸手臂的老師規劃器：以候選搜尋與有界非線性最小平方求解緣夾抓取位姿（第~\ref{sec:grasp} 節），以零空間控制扶正被夾持的容器（第~\ref{sec:null} 節），並以積分式視覺伺服完成容許誤差 4.5 mm 的套疊（第~\ref{sec:nest} 節）。
+\item 一個雙臂時空協調器：整合優先權時空規劃、時間索引佔據、候選改道、路徑時間彎折、執行期防護與路徑重新計時（第~\ref{sec:coord} 節），使兩臂同時作業而不互碰。
+\item 接管式資料蒐集（第~\ref{sec:dagger} 節）與以實機示範校準模擬的辨識流程（第~\ref{sec:calib} 節），使端到端的 pi0.5 學生能從純模擬資料學得任務並對準實機的觀測分布。
+\item 以控制障礙函數為基礎、僅使用關節量測的雙臂安全層（第~\ref{sec:safety} 節），以及固定回合、可配對檢定的評估（第~\ref{sec:exp} 節）。
+\end{itemize}
+
+\section{相關研究}
+\textbf{視覺語言動作模型。}$\pi_0$~\cite{pi0} 與 $\pi_{0.5}$~\cite{pi05} 以 PaliGemma~\cite{paligemma} 視覺語言骨幹加上流匹配~\cite{flow} 的動作專家產生連續動作序列；動作分段執行由 ACT~\cite{act} 推廣。GR00T N1~\cite{groot} 為另一類通用模型；Hi Robot~\cite{hirobot} 以高階語言模型規劃、低階策略執行。
+
+\textbf{模仿學習及其修正。}DAgger~\cite{dagger} 以老師標註學生造訪的狀態緩解分布偏移；DART~\cite{dart} 在示範中注入雜訊以擴大狀態涵蓋；robomimic~\cite{robomimic} 顯示具記憶的策略較適合有內部狀態的示範者。殘差強化學習~\cite{resip,decorator} 在凍結的模仿策略上學習有界修正，DemoStart~\cite{demostart} 以示範中途重置作為課程。
+
+\textbf{多臂協調。}優先權規劃~\cite{erdmann} 與協調圖~\cite{kimmel} 是共用工作空間規劃的經典做法；後續研究加入對方佔據的時間索引預測~\cite{mainprice,lishah}、時間緩衝~\cite{stap}、只在衝突時改道~\cite{stac}、整體規劃與重新計時~\cite{modap,toppra}、非同步的規劃與執行~\cite{apexmr}、不互卡的等待位置~\cite{cap}、安全區間搜尋~\cite{sipp} 與優先權搜尋~\cite{pbs}；路徑與速度分解~\cite{kant} 使讓路可沿原路徑減速實現。
+
+\textbf{學習式策略的安全過濾。}控制障礙函數~\cite{ames} 以二次規劃修正名義控制；VLSA/AEGIS~\cite{vlsa} 將其作為 VLA 的外掛安全層，PACS~\cite{pacs} 沿策略自身路徑縮放速度，SafeBimanual~\cite{safebimanual} 於擴散取樣中加入碰撞引導。
+
+\textbf{模擬到實機。}領域隨機化~\cite{tobin} 以擴大模擬變異換取遷移；模擬與實機共同訓練~\cite{cotrain} 直接混入實機資料；以影像蒸餾狀態策略~\cite{lin,dextrah} 是另一途徑。本文先以實機示範校準模擬的中心值，再保留隨機化，最後混入實機示範。
+
+\textbf{已訓練 VLA 的後續改進。}DSRL~\cite{dsrl}、$\pi_{\text{RL}}$~\cite{pirl}、RECAP~\cite{recap} 與 Spatial Forcing~\cite{sf} 分別以雜訊空間強化學習、線上微調、優勢條件化與空間表徵對齊改進 VLA；AimBot~\cite{aimbot} 以視覺標記輔助對準。前四者為本文的比較對象（第~\ref{sec:others} 節）。
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[node distance=5mm and 7mm]
+\tikzset{w/.style={text width=35mm}}
+\node[bx,w,fill=blue!8] (a1) {\textbf{隨機場景}\\任意擺放的籃、杯、碗\\影像、延遲、物理隨機化};
+\node[bx,w,fill=blue!8,right=of a1] (a2) {\textbf{老師規劃器}\\抓取位姿、零空間扶正\\閉迴路套疊、時空協調};
+\node[bx,w,fill=blue!8,right=of a2] (a3) {\textbf{老師示範}\\影像、狀態、指令、動作\\執行端注入雜訊};
+\node[bx,w,fill=blue!8,right=of a3] (a4) {\textbf{接管示範}\\學生執行至觸發條件\\老師由當下狀態接手};
+\node[bx,w,fill=orange!12,below=9mm of a1] (b1) {\textbf{實機示範}\\逆運動學規劃器驅動\\影像與關節角};
+\node[bx,w,fill=orange!12,right=of b1] (b2) {\textbf{模擬校準}\\相機外參、擺放、幾何\\色彩、姿勢、用詞};
+\node[bx,w,fill=green!10,right=of b2] (b3) {\textbf{混合資料集}\\模擬示範、接管示範\\實機示範};
+\node[bx,w,fill=green!10,right=of b3] (b4) {\textbf{pi0.5 學生}\\三路影像、狀態、語言\\輸出 30 步動作序列};
+\node[bx,w,below=9mm of b1] (c1) {\textbf{觀測}\\頂部與雙腕影像\\關節與滑軌讀值、指令};
+\node[bx,w,right=of c1] (c2) {\textbf{數值轉接}\\關節零點、夾爪行程};
+\node[bx,w,fill=green!10,right=of c2] (c3) {\textbf{pi0.5 推論}\\每 10 步重新推論};
+\node[bx,w,right=of c3] (c4) {\textbf{安全層（可選）}\\控制障礙函數二次規劃};
+\draw[ar] (a1)--(a2); \draw[ar] (a2)--(a3); \draw[ar] (a3)--(a4);
+\draw[ar] (a3)--(b3); \draw[ar] ([xshift=-10mm]a4.south)--++(0,-3.5mm)-|([xshift=9mm]b3.north);
+\draw[ar] ([xshift=8mm]b4.north)--([xshift=8mm]a4.south) node[midway,left,font=\tiny]{學生回到模擬};
+\draw[ar] (b1)--(b2); \draw[ar,dashed] (b2.north)--++(0,3.5mm)-|(a1.south);
+\draw[ar] (b1.south)--++(0,-3mm)-|([xshift=-9mm]b3.south);
+\draw[ar] (b3)--(b4); \draw[ar] (b4.south)--++(0,-5.5mm)-|(c3.north);
+\draw[ar] (c1)--(c2); \draw[ar] (c2)--(c3); \draw[ar] (c3)--(c4);
+\node[font=\scriptsize\bfseries,anchor=east] at ([xshift=-2mm]a1.west) {資料};
+\node[font=\scriptsize\bfseries,anchor=east] at ([xshift=-2mm]b1.west) {學習};
+\node[font=\scriptsize\bfseries,anchor=east] at ([xshift=-2mm]c1.west) {部署};
+\end{tikzpicture}
+\caption{系統總覽。上列：模擬資料引擎由老師規劃器產生示範，並讓學生回到模擬執行、由老師接管以產生修正資料。中列：以實機示範校準模擬（虛線），並把模擬與實機示範混合後微調學生。下列：部署時經數值轉接與可選的安全層控制實機。}
+\label{fig:sys}
+\end{figure*}
+
+\section{問題設定與系統總覽}
+\textbf{硬體。}兩隻 SO-ARM101（各五個旋轉關節與一個夾爪）面對面各安裝於一條直線滑軌；夾爪為 Fin-Ray 軟性指。感測為一台頂部 RealSense D435（僅用彩色影像）與左右腕部相機，不使用深度。
+
+\textbf{符號。}手臂 $a\in\{L,R\}$ 的組態為 $\bm{x}^a=(\bm{q}^a,s^a)\in\R^6$，其中 $\bm{q}^a\in\R^5$ 為關節角、$s^a$ 為滑軌位置，$g^a$ 為夾爪開度。本體狀態 $\bm{s}_t=(\bm{q}^L,g^L,\bm{q}^R,g^R,s^L,s^R)\in\R^{14}$。每個控制步（$\Delta t=1/30$ 秒）的觀測與動作為
+\begin{equation}
+\bm{o}_t=(I^{\text{top}}_t,I^{\text{wL}}_t,I^{\text{wR}}_t,\bm{s}_t,\ell),\qquad \bm{a}_t\in\R^{14},\label{eq:obs}
+\end{equation}
+其中影像大小為頂部 $320\times180$、腕部 $224\times168$，$\ell$ 為語言指令，$\bm{a}_t$ 為與 $\bm{s}_t$ 同排列的位置目標。
+
+\textbf{任務。}指令 $\ell$ 對應配對集合 $\mathcal{G}=\{(i_k,j_k)\}_{k=1}^{K}$，$K\in\{1,2\}$，$i_k$ 為物件、$j_k$ 為籃子。物件依起始位置分配給同側手臂，因此兩組配對可能由兩臂同時執行，也可能由同一隻手臂依序執行。令 $\bm{c}_i$、$\theta_i$ 為物件 $i$ 的底部中心與傾角，$(\bm{b}_j,\psi_j)$ 為籃子 $j$ 的中心與朝向，$(u,v)\T=R_z(-\psi_j)(\bm{c}_i-\bm{b}_j)_{xy}$。放置謂詞為
+\begin{equation}
+\begin{aligned}
+\mathrm{placed}(i,j)\iff{}& \theta_i<0.35\ \wedge\ c_{i,z}<0.06\\
+&\wedge\ |u|<\tfrac{L_b}{2}-r_{\text{bot}}+0.01\\
+&\wedge\ |v|<\tfrac{W_b}{2}-r_{\text{bot}}+0.01,
+\end{aligned}\label{eq:placed}
+\end{equation}
+其中 $L_b,W_b$ 為籃子內部長寬、$r_{\text{bot}}$ 為容器底半徑（單位：公尺與弧度）。回合成功的條件為在 60 秒內對所有 $(i,j)\in\mathcal{G}$ 成立 $\mathrm{placed}(i,j)$ 且夾爪已放開。
+
+\textbf{架構。}圖~\ref{fig:sys} 為系統總覽。老師 $\pi^{\star}$ 可讀取模擬器的完整狀態，學生 $\pi_\theta(\bm{a}_{t:t+H}\mid\bm{o}_t)$ 只使用式~\eqref{eq:obs} 的觀測。第~\ref{sec:teacher}、\ref{sec:coord} 節描述老師，第~\ref{sec:student} 節描述學生與資料，第~\ref{sec:sim}、\ref{sec:calib} 節描述模擬及其校準，第~\ref{sec:safety} 節描述部署。
+
+\section{老師規劃器}\label{sec:teacher}
+\subsection{運動學與有界逆運動學}
+令 $\bm{p}(\bm{x})\in\R^3$、$R(\bm{x})\in SO(3)$ 為固定指尖的位置與夾爪姿態。給定目標 $(\bm{p}^{\ast},R^{\ast})$，逆運動學為有界非線性最小平方問題
+\begin{equation}
+\bm{x}^{\ast}=\argmin_{\bm{x}_{\min}\le\bm{x}\le\bm{x}_{\max}}\ \tfrac12\|\bm{r}(\bm{x})\|^2,\quad
+\bm{r}=\begin{bmatrix} w_p(\bm{p}(\bm{x})-\bm{p}^{\ast})\\ w_R\,\bm{e}_R(\bm{x})\\ w_s(s-s_{\text{pref}})\end{bmatrix},\label{eq:ik}
+\end{equation}
+其中 $\bm{e}_R=\log\!\big(R(\bm{x})\T R^{\ast}\big)^{\vee}$ 為軸角誤差，$s_{\text{pref}}$ 為偏好的滑軌位置（使手臂先平移再向前伸），$w_p=100$、$w_R=1$、$w_s=30$。其解析雅可比為
+\begin{equation}
+\frac{\partial\bm{r}}{\partial\bm{x}}=\begin{bmatrix} w_pJ_p\\ -w_R\,J_l^{-1}(\bm{e}_R)\,R\T J_\omega\\ w_s\bm{e}_6\T\end{bmatrix},
+\end{equation}
+\begin{equation}
+J_l^{-1}(\bm{e})=I-\tfrac12\hx{\bm{e}}+\Big(\tfrac1{\theta^2}-\tfrac{1+\cos\theta}{2\theta\sin\theta}\Big)\hx{\bm{e}}^2,\ \theta=\|\bm{e}\|,
+\end{equation}
+$J_p,J_\omega\in\R^{3\times6}$ 為指尖的位置與角速度雅可比（滑軌為平移關節）。問題以信賴域反射法求解，並自多個起點重複；因手臂只有五個旋轉自由度，姿態通常無法完全達成，殘餘誤差 $(e_p,e_R)=(\|\bm{p}-\bm{p}^{\ast}\|,\|\bm{e}_R\|)$ 交由下一小節的候選搜尋處理。
+
+\subsection{緣夾抓取座標系}\label{sec:grasp}
+容器為圓台，口半徑 $r_{\text{top}}$、底半徑 $r_{\text{bot}}$、高 $h$、壁厚 $t$，壁面斜角 $\alpha=\operatorname{atan2}(r_{\text{top}}-r_{\text{bot}},h)$，口內半徑 $r_{\text{in}}=r_{\text{top}}-t/\cos\alpha$。令 $\bm{c}$ 為底部中心、$\hat{\bm{n}}$ 為容器軸向、$\bm{c}_r=\bm{c}+h\hat{\bm{n}}$ 為口緣中心、$\bm{b}$ 為手臂肩關節軸的水平位置。抓取點位於方位角 $\varphi$ 的緣上，徑向單位向量為
+\begin{equation}
+\bm{u}(\varphi)=R_z(\varphi)\,\frac{-(\bm{b}-\bm{c}_{xy})}{\|\bm{b}-\bm{c}_{xy}\|}.\label{eq:u}
+\end{equation}
+固定指在夾取深度 $d_p$ 處貼於內壁，內壁半徑 $r_w=r_{\text{in}}-d_p\tan\alpha$。寬度為 $2w_b$ 的平面指片貼在曲面內壁時，其邊緣比中心深一個弓高，故內縮量取
+\begin{equation}
+\delta=\max\!\Big(\delta_0,\ r_{lo}-\sqrt{r_{lo}^2-w_b^2}+\epsilon\Big),\ r_{lo}=r_{\text{in}}-(d_p+d_b)\tan\alpha,
+\end{equation}
+其中 $d_b$ 為指片低於指尖的長度。指尖目標為
+\begin{equation}
+\bm{p}^{\ast}=\bm{c}_r+(r_w-\delta-t_f)\,\bm{u}-d_p\hat{\bm{n}},
+\end{equation}
+$t_f$ 為固定指半厚。夾爪座標軸使兩指平行於壁面（傾斜 $\kappa\alpha$，$\kappa=0.5$）、閉合方向為壁面法向：
+\begin{equation}
+\begin{aligned}
+\bm{x}_g&=\bm{u}\cos\kappa\alpha-\hat{\bm{z}}\sin\kappa\alpha,\\
+\bm{z}_g&=\bm{u}\sin\kappa\alpha+\hat{\bm{z}}\cos\kappa\alpha,\qquad \bm{y}_g=\bm{z}_g\times\bm{x}_g,
+\end{aligned}
+\end{equation}
+再繞閉合軸 $\bm{x}_g$ 傾斜 $\beta$，使腕部相機一側朝上而夾點、閉合軸與指尖目標不變：
+\begin{equation}
+R^{\ast}(\varphi,\beta)=\big[\ \bm{x}_g\ \ \bm{y}_g\cos\beta+\bm{z}_g\sin\beta\ \ \bm{z}_g\cos\beta-\bm{y}_g\sin\beta\ \big].\label{eq:Rstar}
+\end{equation}
+本文取 $d_p=12$ mm（杯）與 $14$ mm（碗）、$w_b=13.9$ mm、$d_b=9$ mm。
+
+\subsection{抓取位姿選擇}
+候選集合為 $\mathcal{C}=\Phi\times B$，$\Phi$ 為 18 個等間隔方位角、$B=\{20^\circ,30^\circ,40^\circ,50^\circ\}$。對每個候選求解式~\eqref{eq:ik}，並以實際到達的姿態 $R=R(\bm{x})$ 計算代價
+\begin{equation}
+\begin{aligned}
+J(\varphi,\beta)={}&10^{3}e_p+0.3\,e_R^{\circ}+w_c\,c_{\text{cam}}(R)+w_\phi|q_1|^{\circ}\\
+&+w_d\max(0,d_{\min}-d_{\text{clr}})+w_g\,e_R^{\text{place}},
+\end{aligned}\label{eq:gcost}
+\end{equation}
+\begin{equation}
+\begin{aligned}c_{\text{cam}}(R)&=\max(0,\theta_{\min}-\theta_{\text{up}})+0.3\,\psi_{\text{fwd}},\\ \theta_{\text{up}}&=\arcsin(\hat{\bm{z}}\T R\bm{e}_2),\end{aligned}
+\end{equation}
+其中 $e_R^{\circ}$ 為以度表示的姿態誤差，$\theta_{\text{up}}$ 為相機側的抬高角，$\psi_{\text{fwd}}$ 為鏡頭光軸水平投影與「遠離手臂」方向的夾角，$q_1$ 為肩關節轉角，$d_{\text{clr}}$ 為張開的指片與籃子、桌面的最小距離，$e_R^{\text{place}}$ 為以同一抓取執行放置時的姿態誤差。參數為 $w_c=0.6$、$w_\phi=0.1$、$w_d=8$ mm$^{-1}$、$d_{\min}=4$ mm、$w_g=0.5$、$\theta_{\min}=20^\circ$。可行條件為
+\begin{equation}
+e_R\le10^\circ,\qquad \theta_{\text{up}}\ge\theta_{\min},\qquad \psi_{\text{fwd}}\le90^\circ .\label{eq:gfeas}
+\end{equation}
+演算法~\ref{alg:grasp} 為完整流程。
+\begin{algorithm}[t]
+\caption{抓取位姿選擇}\label{alg:grasp}
+\begin{algorithmic}[1]
+\Require 容器位姿與幾何、手臂組態 $\bm{x}_0$、候選集合 $\mathcal{C}$
+\Ensure 抓取組態 $\bm{x}^{\ast}$
+\State $J^{\ast}\gets\infty$
+\For{$(\varphi,\beta)\in\mathcal{C}$}
+\State 由式~\eqref{eq:u}–\eqref{eq:Rstar} 計算 $(\bm{p}^{\ast},R^{\ast})$
+\If{$c_{\text{cam}}(R^{\ast})$ 顯示鏡頭背對工作區} \textbf{continue} \EndIf
+\State $(\bm{x},e_p,e_R)\gets$ 求解式~\eqref{eq:ik}（起點 $\bm{x}_0$ 與備用起點）
+\If{不滿足式~\eqref{eq:gfeas}} \textbf{continue} \EndIf
+\State 由式~\eqref{eq:gcost} 計算 $J$；若 $J<J^{\ast}$ 則 $(J^{\ast},\bm{x}^{\ast})\gets(J,\bm{x})$
+\EndFor
+\If{$J^{\ast}=\infty$} 取消鏡頭方向的硬性條件，改以懲罰項重做 \EndIf
+\State \Return $\bm{x}^{\ast}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{緣夾鉸鏈與零空間扶正}\label{sec:null}
+夾住容器口緣時，接觸形成一個繞緣切線的鉸鏈，容器在重力下下垂 50° 至 70°，無法以固定的夾爪姿態維持直立。搬運階段因此只約束夾墊中心的位置（三個自由度），其餘自由度用於依量測到的容器傾斜轉動夾爪。令 $J_p,J_\omega\in\R^{3\times n}$ 為夾墊的位置與角速度雅可比（$n=5$），
+\begin{equation}
+J_p^{\#}=J_p\T(J_pJ_p\T+\lambda I)^{-1},\qquad N=I-J_p^{\#}J_p ,
+\end{equation}
+期望的夾爪角速度為 $\bm{\omega}_d=k_n(\hat{\bm{n}}\times\hat{\bm{z}})$，$\hat{\bm{n}}$ 為量測到的容器軸向。零空間內最接近此角速度水平分量的關節運動為
+\begin{equation}
+\bm{z}^{\ast}=A\T(AA\T+\mu I)^{-1}\bm{\omega}_{d,xy},\qquad A=[J_\omega]_{xy}N ,
+\end{equation}
+\begin{equation}
+\Delta\bm{q}=J_p^{\#}k_p(\bm{p}_d-\bm{p})+\operatorname{clip}\!\big(N\bm{z}^{\ast},\pm\Delta q_{\max}\big),
+\end{equation}
+其中 $\lambda=10^{-4}$、$\mu=10^{-3}$、$k_n=0.3$。此控制使容器在放下前回到接近直立。
+
+\subsection{Fin-Ray 指片模型}
+實機的 Fin-Ray 指片為可撓的 TPU。模擬採擬剛體模型~\cite{howell}：每片指片離散為以轉動關節串接的剛性節段，關節力矩為
+\begin{equation}
+\tau_k=-k_b\theta_k-c_b\dot\theta_k,
+\end{equation}
+$k_b=1.5$ N·m/rad、$c_b=0.01$ N·m·s/rad，接觸採軟接觸參數。此模型重現指片包覆口緣的行為，夾爪因此一律完全閉合，且夾取深度淺（口緣位於指片中段）。
+
+\subsection{軌跡段}
+每一段運動為靜止到靜止的最小急動度~\cite{flash} 軌跡
+\begin{equation}
+\bm{x}(t)=\bm{x}_0+(\bm{x}_1-\bm{x}_0)\,\sigma(t/T),\quad \sigma(\tau)=10\tau^3-15\tau^4+6\tau^5,
+\end{equation}
+其峰值速度為 $1.875L/T$、峰值加速度為 $5.7735L/T^2$（$L$ 為路徑長）。段時間由速度上限決定：
+\begin{equation}
+T=\max\!\Big(T_{\min},\ \frac{1.875\max_i|\Delta q_i|}{\bar v_q},\ \frac{1.875|\Delta s|}{\bar v_s}\Big),
+\end{equation}
+$\bar v_q=2.0$ rad/s（夾持容器時 0.8 rad/s）、$\bar v_s=0.09$ m/s；直線段在笛卡兒空間取 12 個節點逐點求解式~\eqref{eq:ik} 後以同一時間律插值，搬運段的指尖速度上限為 0.18 m/s。
+
+\subsection{閉迴路套疊放置}\label{sec:nest}
+容器套入下方容器的幾何條件為其底部中心與下方容器軸心的水平距離不超過
+\begin{equation}
+\varepsilon_{\text{nest}}=r_{\text{in}}-r_{\text{bot}},
+\end{equation}
+杯為 4.5 mm。開迴路放置的誤差中位數為 6.7 mm（關節驅動的穩態誤差與手臂下垂），因此老師改以量測到的容器位置做積分式伺服。令 $\bm{c}^{h}$ 為手上容器的底部中心、$\bm{c}^{s}$ 為下方容器的軸心、$z_{\text{rim}}$ 為其口緣高度。懸停階段的誤差與指尖修正量 $\bm{d}_k\in\R^3$ 為
+\begin{equation}
+\bm{e}_k=\begin{bmatrix}(\bm{c}^{h}_k-\bm{c}^{s}_k)_{xy}-\bm{\kappa}_k\\ c^{h}_{k,z}-(z_{\text{rim}}+h_{\text{hov}})\end{bmatrix},\label{eq:nesterr}
+\end{equation}
+\begin{equation}
+\bm{d}_{k+1}=\sat_{d_{\max}}\!\Big(\bm{d}_k+\sat_{\bar v\Delta t}\big(-K_I\Delta t\,\bm{e}_k\big)\Big),\label{eq:nestint}
+\end{equation}
+其中 $\sat_{c}(\bm{v})=\bm{v}\min(1,c/\|\bm{v}\|)$，$K_I=1$ s$^{-1}$、$\bar v=8$ mm/s、$d_{\max}=20$ mm、$h_{\text{hov}}=8$ mm；指尖指令為 $\bm{p}^{\text{plan}}_k+\bm{d}_k$，經式~\eqref{eq:ik} 轉為關節指令。$\bm{\kappa}_k$ 為下一小節的放開位移補償（杯為零）。懸停期間計畫時鐘暫停；下插的觸發條件為
+\begin{equation}
+\|\bm{e}_{k,xy}\|<\varepsilon_{\text{go}}\ \wedge\ \|\dot{\bm{c}}^{h}_{xy}\|<12\ \text{mm/s}\quad\text{或}\quad t_{\text{hov}}\ge3\ \text{s},\label{eq:trig}
+\end{equation}
+$\varepsilon_{\text{go}}=\max(2\ \text{mm},0.4\,\varepsilon_{\text{nest}})$。下插後、張開夾爪前再次檢查 $\|\bm{e}_{xy}\|\le\varepsilon_{\text{nest}}-0.5$ mm，否則退回懸停高度重試（演算法~\ref{alg:nest}）。此外，目的地的判定忽略尚未靜止或仍在對方夾爪中的容器。
+\begin{algorithm}[t]
+\caption{閉迴路套疊放置}\label{alg:nest}
+\begin{algorithmic}[1]
+\Require 手上容器、下方容器、容許誤差 $\varepsilon_{\text{nest}}$
+\State 搬運至下方容器上方（抬高 15 mm 進場），$\bm{d}\gets\bm{0}$，$n\gets0$
+\Repeat
+\Repeat \Comment{懸停伺服}
+\State 量測 $\bm{c}^{h},\bm{c}^{s}$；由式~\eqref{eq:nesterr}、\eqref{eq:nestint} 更新 $\bm{d}$ 並送出指令
+\Until{式~\eqref{eq:trig} 成立}
+\State 以 0.3 秒下插至放開高度，其間持續修正水平誤差
+\If{$\|\bm{e}_{xy}\|\le\varepsilon_{\text{nest}}-0.5$ mm（至多等待 0.8 秒）}
+\State 張開夾爪並垂直退出；\Return 成功
+\EndIf
+\State 退回懸停高度，$n\gets n+1$
+\Until{$n>3$}
+\State 張開夾爪並退出
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{放開位移補償與重新抓取}
+夾爪張開時，容器沿固定指擺回夾爪一側。實測碗疊碗的位移為徑向 $10.3\pm2.4$ mm、切向 $3.9\pm3.4$ mm；碗在碗中沒有自動對心（每 1 mm 偏移造成 0.033 rad 傾斜），10 mm 的偏移即達式~\eqref{eq:placed} 的傾角上限。令 $\hat{\bm{h}}$ 為由指尖指向容器底部中心的水平單位向量、$\hat{\bm{h}}_{\perp}=R_z(90^\circ)\hat{\bm{h}}$，伺服目標前移
+\begin{equation}
+\bm{\kappa}=k_r\hat{\bm{h}}+k_t\hat{\bm{h}}_{\perp},\qquad (k_r,k_t)=(11.5,\,4.0)\ \text{mm},
+\end{equation}
+放開高度提高到 22.4 mm 使指片不被夾在兩碗之間，觸發與放開門檻為 3 mm 與 5 mm。放開後若 $\mathrm{placed}$ 不成立且容器傾角小於 1.2 rad、高度低於 12 cm，老師重新規劃抓取並再放置一次。
+
+\section{雙臂時空協調}\label{sec:coord}
+兩臂的計畫各自由第~\ref{sec:teacher} 節產生；協調器決定每個計畫何時開始、走哪一條搬運路徑、以及執行中是否減速，使兩臂在任何時刻保持安全距離 $D=2$ cm。
+
+\subsection{幾何與淨空函數}
+手臂 $a$ 在組態 $\bm{x}$ 下的佔據以膠囊體集合 $\mathcal{K}^a(\bm{x})=\{(\bm{A}_n,\bm{B}_n,\rho_n)\}$ 近似：每個連桿的碰撞網格沿主軸取一個膠囊體，每個指片節段取一個膠囊體，手上的容器另取一個沿其軸線的膠囊體。兩線段 $\overline{\bm{A}_n\bm{B}_n}$ 與 $\overline{\bm{A}_m\bm{B}_m}$ 的最近距離 $d_{\text{seg}}$ 有閉式解，兩臂的淨空為
+\begin{equation}
+c\big(\bm{x}^a,\bm{x}^b\big)=\min_{n,m}\ d_{\text{seg}}(\bm{A}_n,\bm{B}_n,\bm{A}_m,\bm{B}_m)-\rho_n-\rho_m .\label{eq:clear}
+\end{equation}
+計算時先以膠囊體外接球的下界剔除不可能成為最近的配對。此近似與精確網格距離相差不超過 3 mm。
+
+\subsection{對方計畫鏈的預測}
+計畫 $\Pi$ 為時間參數化的組態軌跡 $\bm{x}_\Pi(t)$，$t\in[0,T_\Pi]$。對方手臂 $b$ 已承諾的計畫之後，其可預期的後續動作一併視為佔據~\cite{mainprice,lishah}：搬運中的手臂將在放置點上方停留 $T_h=5$ 秒後回到等待姿勢，放置中的手臂將回到等待姿勢，其後靜止。記此時間索引的軌跡為 $\bar{\bm{x}}^b(t)$。
+
+\subsection{候選計畫與可行性}
+手臂 $a$ 在時刻 $t_0$ 需要新計畫時，候選集合為路徑變體 $\Pi_k$（原路徑，以及指尖抬高到 27 cm 或 30 cm、自對方手腕上方飛越的搬運路徑）與延後量 $\delta\in\Delta=\{0,0.5,1,1.5,2,3,4,6\}$ 秒的乘積。候選 $(k,\delta)$ 可行的條件為在所有取樣時刻（間隔 0.1 秒）及時間緩衝 $T_p=0.25$ 秒內保持淨空：
+\begin{equation}
+\min_{t\in[0,T_{\Pi_k}]}\ \min_{|\eta|\le T_p}\ c\big(\bm{x}_{\Pi_k}(t),\ \bar{\bm{x}}^b(t_0+\delta+t+\eta)\big)\ \ge\ D,\label{eq:feas}
+\end{equation}
+且手臂在原地等待 $\delta$ 的期間同樣滿足淨空。時間緩衝吸收追蹤延遲造成的時間誤差~\cite{stap}。協調器選取最早完成者：
+\begin{equation}
+(k^{\ast},\delta^{\ast})=\argmin_{(k,\delta)\ \text{可行}}\ \delta+T_{\Pi_k}.\label{eq:choose}
+\end{equation}
+這是在「路徑 $\times$ 延後」的一維集合上求最早到達~\cite{sipp}，且只改動搬運段~\cite{stac,modap}。
+
+\subsection{優先權}
+兩臂的優先權以字典序決定~\cite{kimmel}：放置中 $\succ$ 搬運中 $\succ$ 其他；同級時先承諾計畫者優先。高優先者（主）規劃時只需避開對方的當前姿態，低優先者（從）必須避開主的整條計畫鏈；主在延遲不超過 2 秒的前提下優先選擇不穿越從之已承諾計畫的方案，避免逼停正在移動的從。
+
+\subsection{路徑時間彎折}
+延後量 $\delta$ 可由起點等待實現，也可在不停下的情況下沿路徑減速吸收~\cite{kant}。令彎折窗 $W=\min(3\delta,T_\Pi+\delta)$，計畫時鐘為
+\begin{equation}
+\tau(t)=t-\delta\,\sigma(t/W),\qquad 0\le t\le W,\label{eq:warp}
+\end{equation}
+其後 $\tau=t-\delta$。時鐘速率 $\dot\tau$ 由 1 平滑降到最低 $1-1.875\,\delta/W$ 再回到 1，路徑不變、結束時間與等待 $\delta$ 相同；最低速率低於 0.3 時不採用彎折。
+
+\subsection{執行期防護}
+承諾時的檢查無法涵蓋追蹤誤差與對方計畫的後續改變。每 3 個控制步，手臂以前瞻時間 $\mathcal{T}=\{0.2,0.4,0.6\}$ 秒檢查
+\begin{equation}
+c_{\text{sh}}=\min_{\tau\in\mathcal{T}}\ \min_{|\eta|\le T_p}c\big(\bm{x}^a(t+\tau),\bar{\bm{x}}^b(t+\tau+\eta)\big),\label{eq:shield}
+\end{equation}
+若 $c_{\text{sh}}<D$（主為 $D/2$，且僅對從的當前姿態檢查）且小於目前淨空，則停止旗標成立。計畫時鐘的速率 $r\in[0,1]$ 以有界斜率追隨目標：
+\begin{equation}
+\begin{aligned}r_{k+1}&=r_k+\operatorname{clip}\!\big(r^{\text{tgt}}-r_k,\ \pm\gamma\Delta t\big),\\ t_0&\gets t_0+(1-r_{k+1})\Delta t,\end{aligned}\label{eq:rate}
+\end{equation}
+$r^{\text{tgt}}=0$（停止）或 $1$，$\gamma=5$ s$^{-1}$。手臂因此沿自己的路徑減速，而不偏離路徑。
+
+\subsection{等待姿勢與互等解除}
+等待姿勢為肩部後收 0.6 rad 的待機姿勢，位於對方所有路徑之外~\cite{cap}；兩臂待機時的最近距離由 4.8 cm 增為 13 cm。若無可行候選，手臂原地保持 0.4 秒後重新決策。若主被從的姿態阻擋超過 1.5 秒，從執行退讓~\cite{pbs}：手上有容器時垂直抬高到飛越高度並重新規劃搬運，否則退回等待姿勢並重新規劃抓取。
+
+\subsection{路徑重新計時}
+每段軌跡皆靜止到靜止，連續的自由運動段之間因此產生不必要的停頓。協調器把一串可銜接的段接成單一路徑 $\bm{Y}(\lambda)$（弧長以加權度量 $\|\operatorname{diag}(1,1,1,1,1,4)\,\mathrm{d}\bm{x}\|$ 定義），以高斯核（$\sigma=0.02$）平滑轉角後，求時間律 $\lambda(t)$~\cite{toppra}。速度上限為
+\begin{equation}
+v_{\max}(\lambda)=\min\!\Big(\bar v_{\text{seg}},\ \min_i\frac{\bar v_i}{|Y_i'(\lambda)|},\ \sqrt{\frac{\max(\bar a_{\text{seg}},a_{\text{lat}})}{\kappa(\lambda)}}\Big),
+\end{equation}
+其中 $\bar v_{\text{seg}},\bar a_{\text{seg}}$ 為該段原本五次式的峰值速度與加速度、$\bar v_i$ 為各關節與滑軌的速度上限、$\kappa$ 為路徑曲率、$a_{\text{lat}}=3$ rad/s$^2$。前向與後向掃描給出可行的速度包絡：
+\begin{equation}
+\begin{aligned}
+v_{i+1}&\gets\min\!\big(v_{i+1},\sqrt{v_i^2+2\bar a_i\Delta\lambda_i}\big)\quad(i=0,\dots,n-2),\\
+v_{i}&\gets\min\!\big(v_{i},\sqrt{v_{i+1}^2+2\bar a_i\Delta\lambda_i}\big)\quad(i=n-2,\dots,1),
+\end{aligned}
+\end{equation}
+再以 0.12 秒的移動平均限制急動度。抓取、放開與需要對準的段保留其停頓；夾爪張開可與手臂移動同時進行。
+
+演算法~\ref{alg:coord} 彙整決策流程，圖~\ref{fig:coord} 為其示意。
+\begin{algorithm}[t]
+\caption{雙臂時空協調（手臂 $a$ 需要新計畫時）}\label{alg:coord}
+\begin{algorithmic}[1]
+\Require 候選路徑 $\{\Pi_k\}$、對方 $b$ 的計畫與階段、時刻 $t_0$
+\State 預測 $\bar{\bm{x}}^b(\cdot)$；若 $a$ 為主，$\bar{\bm{x}}^b\gets$ 對方當前姿態
+\State $J^{\ast}\gets\infty$
+\For{$k=1,\dots$；$\delta\in\Delta$（遞增）}
+\If{$\delta>0$ 且彎折 \eqref{eq:warp} 後的計畫滿足式~\eqref{eq:feas}}
+\State 以彎折計畫更新 $(J^{\ast},\Pi^{\ast})$；\textbf{break}
+\EndIf
+\If{原地等待 $\delta$ 不滿足淨空} \textbf{break} \EndIf
+\If{$(k,\delta)$ 滿足式~\eqref{eq:feas}}
+\State 以 $\delta+T_{\Pi_k}$ 更新 $(J^{\ast},\Pi^{\ast})$；\textbf{break}
+\EndIf
+\EndFor
+\If{$J^{\ast}<\infty$} 重新計時並承諾 $\Pi^{\ast}$
+\Else\ 原地保持 0.4 秒；若主被阻擋逾 1.5 秒，令從退讓
+\EndIf
+\State 執行中每 3 步以式~\eqref{eq:shield}、\eqref{eq:rate} 更新時鐘速率
+\end{algorithmic}
+\end{algorithm}
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=4mm and 3mm]
+\tikzset{w/.style={text width=24.5mm}}
+\node[bx,w,fill=blue!8] (p1) {\textbf{對方計畫鏈}\\已承諾計畫與\\可預期的後續};
+\node[bx,w,right=of p1] (p2) {\textbf{候選}\\原路徑、飛越\\乘以延後 0–6 秒};
+\node[bx,w,right=of p2] (p3) {\textbf{時空淨空}\\膠囊體距離 $\ge D$\\時間緩衝 $\pm T_p$};
+\node[bx,w,fill=green!10,below=6mm of p1] (q1) {\textbf{承諾最早完成者}\\彎折或等待\\重新計時};
+\node[bx,w,fill=orange!12,right=of q1] (q2) {\textbf{無可行候選}\\保持後重試\\互等則從退讓};
+\node[bx,w,fill=orange!12,right=of q2] (q3) {\textbf{執行期防護}\\前瞻 0.2–0.6 秒\\沿路徑減速};
+\draw[ar] (p1)--(p2); \draw[ar] (p2)--(p3);
+\draw[ar] (p3.south)--++(0,-3mm)-|(q1.north); \draw[ar] ($(p3.south)+(0,-3mm)$)-|(q2.north);
+\draw[ar] (q1.south)--++(0,-2.5mm)-|(q3.south);
+\end{tikzpicture}
+\caption{雙臂時空協調器的決策流程。}
+\label{fig:coord}
+\end{figure}
+
+\section{學生策略與資料}\label{sec:student}
+\subsection{模型}
+學生為 $\pi_{0.5}$~\cite{pi05}（圖~\ref{fig:model}），以開源實作微調。三路影像經 SigLIP 視覺編碼器成為影像詞元，與語言指令及離散化的本體狀態一同輸入 PaliGemma 骨幹；動作專家以前綴表徵為條件，輸出 $H=30$ 步、每步 14 維的動作序列 $A_t=(\bm{a}_t,\dots,\bm{a}_{t+H-1})$。
+
+\textbf{動作表示。}關節與滑軌以相對於當前狀態的增量表示、夾爪為絕對值：
+\begin{equation}
+\tilde{\bm{a}}_{t+h}=\bm{a}_{t+h}-M\bm{s}_t,\qquad M=\operatorname{diag}(\bm{m}),
+\end{equation}
+$\bm{m}$ 在夾爪維度為 0、其餘為 1；狀態與動作再以資料集統計量正規化。執行時還原為絕對目標 $\bm{a}_{t+h}=\tilde{\bm{a}}_{t+h}+M\bm{s}_t$。
+
+\textbf{訓練目標。}流匹配~\cite{flow} 損失為
+\begin{equation}
+\begin{aligned}\mathcal{L}(\theta)&=\mathbb{E}_{\tau,\bm{\epsilon},(\bm{o},A)}\big\|\bm{v}_\theta(A^{\tau},\bm{o},\tau)-(\bm{\epsilon}-A)\big\|^2,\\ A^{\tau}&=\tau\bm{\epsilon}+(1-\tau)A,\end{aligned}
+\end{equation}
+$\bm{\epsilon}\sim\mathcal{N}(0,I)$、$\tau\in(0,1)$。
+
+\textbf{推論。}自 $A^{1}=\bm{\epsilon}$ 起以 $N=10$ 步歐拉法積分
+\begin{equation}
+A^{\tau-1/N}=A^{\tau}-\tfrac1N\,\bm{v}_\theta(A^{\tau},\bm{o}_t,\tau),
+\end{equation}
+得到 $A_t$ 後只執行前 $K=10$ 步，再以最新觀測重新推論（滾動時域執行，演算法~\ref{alg:infer}）。
+\begin{algorithm}[t]
+\caption{部署時的推論迴圈}\label{alg:infer}
+\begin{algorithmic}[1]
+\Require 策略 $\bm{v}_\theta$、指令 $\ell$、執行長度 $K$
+\While{任務未結束}
+\State 讀取 $\bm{o}_t$；$\bm{s}_t\gets T_{r\to m}(\bm{s}^{\text{real}}_t)$ \Comment{式~\eqref{eq:adapter}}
+\State $A\gets\bm{\epsilon}$；\textbf{for} $n=1..N$：$A\gets A-\frac1N\bm{v}_\theta(A,\bm{o}_t,\tau_n)$
+\State 反正規化並還原絕對目標 $\bm{a}_{t:t+H}$
+\For{$h=0,\dots,K-1$}
+\State $\bm{a}\gets\mathrm{SafetyFilter}(\bm{s}_{t+h},\bm{a}_{t+h})$ \Comment{可選，演算法~\ref{alg:cbf}}
+\State 送出 $T_{m\to r}(\bm{a})$，等待 $\Delta t$
+\EndFor
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[node distance=3mm and 8mm]
+\node[bx,text width=27mm] (i1) {頂部影像 $320\times180$};
+\node[bx,text width=27mm,below=of i1] (i2) {左腕影像 $224\times168$};
+\node[bx,text width=27mm,below=of i2] (i3) {右腕影像 $224\times168$};
+\node[bx,text width=27mm,below=of i3] (i4) {指令 $\ell$ 與狀態 $\bm{s}_t$\\（離散化為詞元）};
+\node[bx,fill=blue!8,text width=25mm,minimum height=36mm,right=of i2] (enc) {\textbf{視覺編碼器}\\SigLIP\\三張影像各自\\編碼為詞元};
+\node[bx,fill=blue!8,text width=30mm,minimum height=50mm,right=of enc,yshift=-7mm] (vlm) {\textbf{視覺語言骨幹}\\PaliGemma\\影像詞元與文字詞元\\輸出前綴表徵};
+\node[bx,fill=green!10,text width=30mm,minimum height=30mm,right=of vlm,yshift=9mm] (exp) {\textbf{動作專家}\\流匹配速度場 $\bm{v}_\theta$\\10 步歐拉積分};
+\node[bx,text width=30mm,below=5mm of exp] (noi) {雜訊 $\bm{\epsilon}\sim\mathcal{N}(0,I)$\\流時間 $\tau:1\to0$};
+\node[bx,text width=30mm,right=of exp,yshift=8mm] (out) {動作序列 $\tilde A_t\in\R^{30\times14}$\\關節增量、夾爪、滑軌};
+\node[bx,fill=orange!12,text width=30mm,below=6mm of out] (ex) {還原絕對目標\\執行前 10 步後重新推論};
+\draw[ar] (i1.east)--(i1.east-|enc.west); \draw[ar] (i2.east)--(i2.east-|enc.west); \draw[ar] (i3.east)--(i3.east-|enc.west);
+\draw[ar] (i4.east)--(i4.east-|vlm.west); \draw[ar] (enc.east)--(enc.east-|vlm.west);
+\draw[ar] (exp.west-|vlm.east)--(exp.west); \draw[ar] (noi)--(exp); \draw[ar] (exp.east|-out.west)--(out.west); \draw[ar] (out)--(ex);
+\end{tikzpicture}
+\caption{學生模型。三路影像、語言指令與離散化的本體狀態經視覺語言骨幹成為前綴表徵；動作專家以流匹配自雜訊積分出 30 步動作序列，每執行 10 步重新推論。}
+\label{fig:model}
+\end{figure*}
+
+\subsection{老師示範與雜訊注入}
+老師在隨機場景中執行並記錄 $(\bm{o}_t,\bm{a}^{\star}_t)$，只保留成功的回合。為擴大狀態涵蓋，執行端注入雜訊而標籤保持不變~\cite{dart}：
+\begin{equation}
+\bm{a}^{\text{exec}}_t=\bm{a}^{\star}_t+M\bm{\xi}_t,\quad \bm{\xi}_t\sim\mathcal{N}(0,\sigma_a^2I),\ \sigma_a=0.04\ \text{rad},
+\end{equation}
+資料集記錄 $(\bm{o}_t,\bm{a}^{\star}_t)$。另有一部分回合在執行中以外力推動物件（位移 3.5–5.5 cm），由老師重新抓取。
+
+\subsection{接管式資料蒐集}\label{sec:dagger}
+僅以老師示範訓練的學生在偏離示範分布後缺乏修正資料。DAgger~\cite{dagger} 於學生造訪的每個狀態查詢老師；但本文的老師為帶有內部計畫的規劃器，逐步查詢的標籤不連貫。本文改由老師自學生造成的狀態\emph{接管}並完成任務：令 $d_{\pi_n}$ 為學生 $\pi_n$ 的狀態分布，接管時刻 $t_{\text{sw}}$ 之後的資料
+\begin{equation}
+\mathcal{D}_{n+1}=\mathcal{D}_n\cup\big\{(\bm{o}_t,\bm{a}^{\star}_t)\ \big|\ t\ge t_{\text{sw}},\ \bm{s}_{t_{\text{sw}}}\sim d_{\pi_n},\ \text{回合成功}\big\},
+\end{equation}
+\begin{equation}
+\pi_{n+1}=\argmin_\theta\ \mathcal{L}(\theta;\mathcal{D}_{n+1})\quad(\text{自}\ \pi_n\ \text{的權重起微調}).\label{eq:ft}
+\end{equation}
+接管時刻由兩類觸發決定：（a）時間 $t_{\text{sw}}\sim\mathcal{U}(2,30)$ 秒；（b）失敗狀態，即某一目標容器靜止且滿足
+\begin{equation}
+\theta_i>0.35\ \ \vee\ \ c_{i,z}>z_{\text{sup}}+0.02\ \ \vee\ \ \|\bm{c}_i-\bm{c}_i^{0}\|_{xy}>0.03,
+\end{equation}
+或被夾持於空中而靜止（停滯），並持續一段隨機時間。接管時老師讀取當前狀態，對尚未完成的配對重新規劃；手上已有容器者直接進入放置（演算法~\ref{alg:dagger}）。
+\begin{algorithm}[t]
+\caption{接管式資料蒐集（第 $n$ 輪）}\label{alg:dagger}
+\begin{algorithmic}[1]
+\Require 學生 $\pi_n$、老師 $\pi^{\star}$、場景分布 $\mathcal{P}$、資料集 $\mathcal{D}_n$
+\For{每個回合}
+\State 取樣場景與指令 $\sim\mathcal{P}$，取樣 $t_{\text{sw}}$
+\While{$t<t_{\text{sw}}$ 且失敗狀態未觸發}
+\State 以演算法~\ref{alg:infer}（$K=10$，啟用安全層）執行 $\pi_n$
+\EndWhile
+\State $\pi^{\star}$ 由當前狀態重新規劃並執行至回合結束，記錄 $(\bm{o}_t,\bm{a}^{\star}_t)$
+\If{回合成功} 將紀錄加入 $\mathcal{D}_{n+1}$ \EndIf
+\EndFor
+\State 由式~\eqref{eq:ft} 微調得 $\pi_{n+1}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{訓練}
+每一輪自上一版權重微調 6000 步，學習率 $2\times10^{-5}$、批次 128，於四張 H100 上以參數分片的資料平行訓練，約 2.5 小時。BiNest 的訓練集為 5896 個模擬回合（約 357 萬個畫面），包含老師示範與三輪接管示範，其中最後一輪有半數來自兩個杯子放入同一籃的場景。
+
+\section{模擬資料引擎}\label{sec:sim}
+\textbf{平台。}所有資料由 Isaac Lab~\cite{orbit} 產生，物理為 Newton 後端，三路相機以平行環境渲染；老師的運動學規劃在 MuJoCo~\cite{mujoco} 模型上進行，再於 Isaac Lab 中執行。容器以 16 片薄壁組成。
+
+\textbf{接觸時間常數。}軟接觸的時間常數 $\tau_c$ 被求解器限制為不小於兩倍的步長，$\tau_c\ge2\,\Delta t_{\text{phys}}$。在預設步長下，容器接觸被迫放軟，導致杯與杯互相穿透並彈飛。把每個控制步的物理子步數提高到 8，使 $\Delta t_{\text{phys}}$ 足夠小之後，此現象消失。
+
+\textbf{隨機化。}每個回合重新取樣表~\ref{tab:dr} 所列的因素。代表性的模型如下。影像延遲為 $\hat I_t=I_{t-d}$，頂部 $d\sim\mathcal{U}\{2,3,4\}$ 步、腕部 $d\sim\mathcal{U}\{1,2,3\}$ 步，動作延遲 0–2 步。曝光為對數均勻的增益 $I\gets gI$，$\log g\sim\mathcal{U}(\log0.5,\log1.8)$；色溫 $T_c\sim\mathcal{U}(2700,7000)$ K 經部分白平衡後成為各色頻增益。編碼器讀值為
+\begin{equation}
+\hat q=\Big\lfloor\frac{q}{\Delta_q}\Big\rceil\Delta_q+b_q+n_q,\qquad \Delta_q=\frac{2\pi}{4096},
+\end{equation}
+$b_q$ 為每回合的偏差、$n_q$ 為每步雜訊。腕部相機採除法畸變模型 $\bm{u}_d=\bm{u}/(1+k_1\|\bm{u}\|^2)$，$k_1\in[-0.08,0]$。物件色彩以色票 $\bm{\rho}$ 的次方作為反射率，$\bm{\alpha}=\bm{\rho}^{\gamma}$（見第~\ref{sec:calib} 節）。
+\begin{table}[t]
+\caption{模擬中的隨機化因素}\label{tab:dr}
+\centering\footnotesize
+\begin{tabular}{@{}L{11mm}L{72mm}@{}}
+\toprule
+類別 & 內容\\
+\midrule
+場景 & 三個籃子各自取樣位置與朝向（中心範圍 $12\times62$ cm、朝向 $\pm34^\circ$）；杯碗置於任何不重疊的空位；一或兩組配對\\
+外觀 & 物件色彩的飽和度、色相、亮度與反射率次方；手臂顏色；背景影像與桌邊雜物；桌布明暗\\
+影像 & 色溫 2700–7000 K 與部分白平衡、曝光 0.5–1.8 倍、光照梯度、柔和陰影、感測雜訊、壓縮品質、失焦、腕部運動模糊\\
+相機 & 頂部相機位姿 $\pm3$ cm、$\pm3^\circ$，焦距 $\pm3\%$；腕部相機安裝 $\pm4$ mm、$\pm4^\circ$，對角視角 $90\pm3^\circ$，畸變與主點偏移\\
+時序 & 頂部影像延遲 2–4 步、腕部 1–3 步、動作 0–2 步\\
+本體 & 編碼器量化、雜訊與偏差；驅動增益 $\pm30\%$、關節摩擦、伺服死區 0–$1^\circ$\\
+物理 & 物件質量 $\pm30\%$、摩擦係數 0.3–0.9、滑軌起始位置\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{以實機示範校準模擬}\label{sec:calib}
+隨機化只能涵蓋範圍以內的差異；若模擬的中心值偏離實機，擴大範圍不能補救。由逆運動學規劃器驅動的實機示範同時記錄影像與關節角，因此可用正向運動學把實機場景的幾何反推出來（演算法~\ref{alg:calib}）。
+
+\textbf{數值慣例。}實機與模型的關節零點差 $\Delta\bm{q}$ 以比對夾取瞬間的指尖高度確定；夾爪開度為分段線性對應：
+\begin{equation}
+T_{r\to m}:\ \bm{q}^{m}=\bm{q}^{r}+\Delta\bm{q},\quad
+g^{m}=\begin{cases}\dfrac{0.40}{0.28}\,g^{r}, & g^{r}>0,\\[2mm] \dfrac{0.34}{0.165}\,g^{r}, & g^{r}\le0,\end{cases}\label{eq:adapter}
+\end{equation}
+$\Delta\bm{q}=(0,0,-0.1117,0,0.0128)$ rad；$T_{m\to r}$ 為其逆（閉合指令兩邊相同）。
+
+\textbf{頂部相機外參。}相機以位置 $\bm{c}$ 與注視點 $\bm{l}$ 參數化（不滾轉、焦距已知），$R(\bm{c},\bm{l})$ 為對應的注視旋轉、$\pi$ 為針孔投影。對應點取自手臂夾持物件移動的片段：$\bm{p}_k$ 為正向運動學給出的指尖位置、$\bm{u}_k$ 為影像中物件色塊的中心，另加定位標籤的已知位置：
+\begin{equation}
+(\bm{c}^{\ast},\bm{l}^{\ast})=\argmin_{\bm{c},\bm{l}}\ \sum_k\Big\|\pi\big(R(\bm{c},\bm{l})(\bm{p}_k-\bm{c})\big)-\bm{u}_k\Big\|^2 .\label{eq:pnp}
+\end{equation}
+
+\textbf{桌面擺放。}對每個示範，以夾爪閉合與張開瞬間的指尖位置 $\bm{p}(\bm{x}_{t_{\text{close}}})$、$\bm{p}(\bm{x}_{t_{\text{open}}})$ 得到物件起點與籃內落點；各籃子的位姿另以方盒輪廓擬合。其統計決定模擬的擺放分布。
+
+\textbf{物件幾何。}物件參數化為圓台 $\bm{\vartheta}=(r_{\text{top}},h)$。令 $S(\bm{\vartheta})$ 為其在已校準相機下的投影輪廓、$\mathcal{M}$ 為影像遮罩，兩者質心對齊後最大化交併比：
+\begin{equation}
+\bm{\vartheta}^{\ast}=\arg\max_{\bm{\vartheta}}\ \frac{|S(\bm{\vartheta})\cap\mathcal{M}|}{|S(\bm{\vartheta})\cup\mathcal{M}|}.\label{eq:iou}
+\end{equation}
+
+\textbf{色彩。}渲染輸出為 sRGB，$\text{sRGB}=\Gamma(\bm{\alpha})$。以色相分群量測各物件的 sRGB 中位數 $\bm{\rho}$ 作為色票，反射率取 $\bm{\alpha}=\bm{\rho}^{\gamma}$，$\gamma\sim\mathcal{U}(1.9,2.5)$；原設定 $\gamma\sim\mathcal{U}(1,2.2)$ 使顏色偏白。
+
+\textbf{指令用詞與夾取姿勢。}統計實機指令對各顏色的用語與夾取瞬間的夾爪傾角（中位數 $42^\circ$），使模擬的指令產生器與老師的候選傾角與之一致。
+
+\textbf{驗證。}依實測座標重建同一場景，並令模擬手臂逐步重播實機的關節軌跡，將三路畫面與實機逐格重疊。
+\begin{algorithm}[t]
+\caption{以實機示範校準模擬}\label{alg:calib}
+\begin{algorithmic}[1]
+\Require 實機示範 $\{(I_t,\bm{s}^{\text{real}}_t)\}$、模擬的運動學模型
+\State 由夾取高度估計 $\Delta\bm{q}$ 與夾爪對應 \eqref{eq:adapter}
+\State 取夾持移動片段的 $(\bm{p}_k,\bm{u}_k)$ 與標籤，解式~\eqref{eq:pnp} 得相機外參
+\State 以夾爪開合瞬間的指尖位置估計每回合的物件與籃子位置
+\State 對每類物件解式~\eqref{eq:iou} 得尺寸；量測色票 $\bm{\rho}$
+\State 統計指令用詞與夾取傾角
+\State 更新模擬的相機、擺放分布、幾何、色票與指令產生器
+\State 重建場景並重播關節軌跡，檢查三路畫面的重疊
+\end{algorithmic}
+\end{algorithm}
+
+\section{部署時的安全層}\label{sec:safety}
+\subsection{控制障礙函數過濾}
+安全層為可選的動作過濾器，採用 VLSA/AEGIS~\cite{vlsa} 的橢球障礙函數，本文把障礙物由靜態物體改為\emph{另一隻手臂}，控制輸入由末端速度改為兩臂的關節與滑軌速度 $\bm{u}\in\R^{12}$。它只使用量測到的關節角。
+
+第~\ref{sec:coord} 節的每個膠囊體（半長 $l$、半徑 $\rho$）以包覆它的橢球表示，半軸為
+\begin{equation}
+a_1=\max\!\big(l/0.6,\ l+\rho\big)+D_s/2,\qquad a_2=a_3=1.25\rho+D_s/2,\label{eq:ell}
+\end{equation}
+$D_s$ 為安全邊界。令橢球 $i$（左臂）與 $j$（右臂）的中心為 $\bm{p}_i,\bm{p}_j$、世界座標下的形狀矩陣為 $\bar Q_i=R_iQ_iR_i\T$，$Q_i=\operatorname{diag}(a_1,a_2,a_3)$，$\bm{z}_{ij}$ 為單位分離方向。障礙函數為
+\begin{equation}
+h_{ij}=\frac{(\bm{p}_j-\bm{p}_i)\T\bar Q_i^{-1}\bm{z}_{ij}-\big\|\bar Q_j\bar Q_i^{-1}\bm{z}_{ij}\big\|-1}{\big\|\bar Q_i^{-1}\bm{z}_{ij}\big\|},
+\end{equation}
+$h_{ij}\ge0$ 表示兩橢球被以 $\bm{z}_{ij}$ 為法向的平面分離。分離方向為輔助狀態，其動態為 $\dot{\bm{z}}_{ij}=(I-\bm{z}_{ij}\bm{z}_{ij}\T)\bm{u}_{z,ij}$。$h_{ij}$ 對時間的導數對 $(\bm{u},\bm{u}_z)$ 為線性：
+\begin{equation}
+\dot h_{ij}=\bm{g}_{ij}\T\bm{u}+\bm{b}_{ij}\T\bm{u}_{z,ij},
+\end{equation}
+其中 $\bm{g}_{ij}$ 由 $\partial h/\partial\bm{p}$、$\partial h/\partial\bm{\omega}$ 經兩臂的雅可比映射到關節空間。名義輸入為 $\bm{u}_{\text{ref}}=(\bm{a}_t-\bm{s}_t)/\Delta t$。對距離小於 10 cm 的至多 6 對膠囊體，求解二次規劃
+\begin{equation}
+\begin{aligned}
+\min_{\bm{u},\{\bm{u}_{z,ij}\}}\ & \tfrac1{25}\|\bm{u}-\bm{u}_{\text{ref}}\|^2+\sum_{ij}\|\bm{u}_{z,ij}-\bm{u}^{\text{nom}}_{z,ij}\|^2\\
+\text{s.t.}\ \ & \bm{g}_{ij}\T\bm{u}+\bm{b}_{ij}\T\bm{u}_{z,ij}+\alpha\,h_{ij}\ge0\quad\forall(i,j),
+\end{aligned}\label{eq:qp}
+\end{equation}
+$\alpha=10$。輸出為 $\bm{a}'_t=\bm{s}_t+\bm{u}^{\ast}\Delta t$（夾爪維度不變）。若名義輸入已滿足所有約束則不求解。另有沿策略自身路徑煞車的變體~\cite{pacs}：以每臂一個速度比例 $\bm{\lambda}\in[0,1]^2$ 取代 $\bm{u}$，$\bm{u}=(\lambda_L\bm{u}^L_{\text{ref}},\lambda_R\bm{u}^R_{\text{ref}})$，目標為 $\|\bm{\lambda}-\bm{1}\|^2$。演算法~\ref{alg:cbf} 為每個控制步的流程。
+\begin{algorithm}[t]
+\caption{雙臂控制障礙函數過濾（每個控制步）}\label{alg:cbf}
+\begin{algorithmic}[1]
+\Require 量測狀態 $\bm{s}_t$、策略動作 $\bm{a}_t$
+\State 以正向運動學計算兩臂膠囊體及其橢球~\eqref{eq:ell}
+\State 取淨空 \eqref{eq:clear} 最小且小於 10 cm 的至多 6 對 $(i,j)$
+\If{無此配對} \Return $\bm{a}_t$ \EndIf
+\State 對每對計算 $h_{ij},\bm{g}_{ij},\bm{b}_{ij}$；新配對先積分 $\bm{z}_{ij}$ 至收斂
+\State $\bm{u}_{\text{ref}}\gets(\bm{a}_t-\bm{s}_t)/\Delta t$
+\If{$\bm{u}_{\text{ref}}$ 滿足式~\eqref{eq:qp} 的所有約束} $\bm{u}^{\ast}\gets\bm{u}_{\text{ref}}$
+\Else\ 以 OSQP~\cite{osqp} 求解式~\eqref{eq:qp} 得 $\bm{u}^{\ast}$
+\EndIf
+\State $\bm{z}_{ij}\gets\operatorname{normalize}\big(\bm{z}_{ij}+(I-\bm{z}_{ij}\bm{z}_{ij}\T)\bm{u}^{\ast}_{z,ij}\Delta t\big)$
+\State \Return $\bm{s}_t+\bm{u}^{\ast}\Delta t$（限制於關節範圍）
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{策略護盾}
+另一個不需求解最佳化的防護為取樣式護盾，同樣只使用關節量測。令 $\mathcal{H}=\{\varnothing,\{R\},\{L\},\{L,R\}\}$ 為「本步哪些手臂保持不動」的選項，$\hat{\bm{x}}^a_{H}(\tau)$ 為動作序列在前瞻 $\tau$ 步的指令（$a\in H$ 時取當前組態），$\varrho(\cdot,\cdot)$ 為以精確網格計算的兩臂最大穿透深度（無接觸時為 0）。護盾在三個前瞻點 $\mathcal{T}_s$ 上求
+\begin{equation}
+H^{\ast}=\argmin_{H\in\mathcal{H}}\ \max_{\tau\in\mathcal{T}_s}\ \varrho\big(\hat{\bm{x}}^L_{H}(\tau),\hat{\bm{x}}^R_{H}(\tau)\big),\label{eq:pshield}
+\end{equation}
+並依 $\varnothing,\{R\},\{L\},\{L,R\}$ 的順序取第一個使目標為零者；若皆不為零（已經接觸），取穿透最小者，使兩臂得以分開。
+
+\section{實驗}\label{sec:exp}
+\subsection{設定}
+\textbf{評估。}使用固定的 320 個模擬回合（84 回合只需一隻手臂、236 回合兩臂皆有任務），不啟用安全層，回合上限 60 秒。指標為成功率、成功回合的平均完成時間 $\bar T$，以及兩臂互碰回合比例（回合中任一控制步兩臂碰撞網格發生接觸即計為互碰回合）。固定場景使兩個模型可做配對符號檢定：令 $W,L$ 為只有其中一方成功的回合數、$n=W+L$，
+\begin{equation}
+p=\min\!\Big(1,\ 2\sum_{k=0}^{\min(W,L)}\binom{n}{k}2^{-n}\Big).
+\end{equation}
+\textbf{比較對象。}基準為以較早期資料訓練的 $\pi_{0.5}$（v6）；mixG 為修正物理後加入一輪接管示範的中間版本；老師的成功率為模仿學習的上限。
+
+\subsection{主要結果}
+表~\ref{tab:main} 為主要結果。BiNest 相對於基準把合計成功率提高 12.5 個百分點，成功回合快 9.1 秒；相對於 mixG 的配對檢定為 50 勝 28 負（$p=0.017$）。同一權重的兩次獨立評估為 0.828 與 0.847。表~\ref{tab:cat} 依任務類別列出成功數：學生與老師的差距集中於杯子的套疊，學生在放開前的對準誤差中位數約 14 mm，大於 $\varepsilon_{\text{nest}}=4.5$ mm；頂部影像每像素對應 6–9 mm，而腕部視角在此階段被手上的杯子遮蔽。
+\begin{table}[t]
+\caption{固定 320 回合的結果}\label{tab:main}
+\centering\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+模型 & 單臂 & 雙臂 & 合計 & $\bar T$（秒） & 互碰\\
+ & (84) & (236) & (320) & & 回合\\
+\midrule
+基準 v6 & .774 & .703 & .722 & 46.2 & —\\
+mixG & .821 & .737 & .759 & 38.5 & 6.4\%\\
+BiNest & \textbf{.881} & \textbf{.835} & \textbf{.847} & \textbf{37.1} & \textbf{2.5\%}\\
+\midrule
+老師（上限） & — & — & .963 & 26.1 & 0\\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{table}[t]
+\caption{依任務類別的成功數}\label{tab:cat}
+\centering\footnotesize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+類別（回合數） & BiNest & 老師\\
+\midrule
+單一任務（54） & 53 & 54\\
+兩臂各一個任務、不同籃子（150） & 139 & 148\\
+同一隻手臂依序兩個任務（21） & 16 & 20\\
+一杯一碗放入同一籃（49） & 42 & 47\\
+兩個碗放入同一籃並套疊（24） & 17 & 19\\
+兩個杯子放入同一籃並套疊（22） & 4 & 20\\
+\midrule
+合計（320） & 271 & 308\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{雙臂時空協調}
+表~\ref{tab:coord} 比較老師在不同協調方式下的表現。相對於整段任務互斥的輪流作業，協調器把完成時間縮短 35\%（35.1 秒到 22.9 秒）而互碰維持為零；兩臂同時移動的時間由每回合 1.6 秒增為 6.6 秒；重新計時把每個任務的停頓次數由 8.2 降為 3.7。不加任何協調時 28\% 的回合發生互碰。學生模仿協調器的示範後，雙臂回合的成功率由基準的 0.703 提高到 0.835。
+\begin{table}[t]
+\caption{老師在不同協調方式下的表現（相同場景）}\label{tab:coord}
+\centering\footnotesize
+\begin{tabular}{@{}L{27mm}cccL{20mm}@{}}
+\toprule
+設定 & 成功率 & $\bar T$（秒） & 互碰 & 測試\\
+\midrule
+輪流作業 & .952 & 35.1 & 0 & Isaac Lab，459 場景\\
+協調器與重新計時 & .946 & 22.9 & 0 & 同上\\
+輪流作業 & .914 & 32.1 & 0 & MuJoCo，256 回合\\
+協調器 & .910 & 28.3 & 0 & 同上\\
+無協調 & .859 & — & 28\% & Isaac Lab，64 回合\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{閉迴路套疊與放開補償}
+表~\ref{tab:nest} 顯示閉迴路伺服把兩個杯子同一籃的老師成功率由 0.581 提高到 0.935，在未用於調整的 134 個場景上為 0.903；放開時的誤差中位數由 6.7 mm 降為 1.9 mm。碗的套疊在加入閉迴路與放開位移補償後由 0.75 提高到 0.93，放開後的偏移中位數為 3 mm。
+\begin{table}[t]
+\caption{老師在套疊場景的成功率}\label{tab:nest}
+\centering\footnotesize
+\begin{tabular}{@{}L{38mm}ccc@{}}
+\toprule
+場景 & 開迴路 & 閉迴路 & 場景數\\
+\midrule
+兩杯同一籃（調整用） & .581 & .935 & 93\\
+兩杯同一籃（保留） & — & .903 & 134\\
+兩碗同一籃（含放開補償） & .75 & .93 & 84\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{設計選擇的消融}
+表~\ref{tab:abl} 彙整各設計選擇的影響。（i）每 10 步重新推論優於每 5 步。（ii）老師的安全距離加大到 5 cm 或 8 cm 時，學生在雙臂回合出現兩臂互等：讓路決定依賴「誰先承諾」這個影像無法觀測的狀態，距離愈大此類決定愈多。（iii）修正接觸時間常數後，同樣一輪接管示範帶來 3.7 個百分點的進步。（iv）安全層對較弱的模型把互碰回合由 15 降為 4 並提高成功率；BiNest 已自行避讓，安全層不再提高成功率。（v）把輸入解析度提高到 448 未改善套疊對準。
+\begin{table}[t]
+\caption{設計選擇的消融（合計成功率，除非另註）}\label{tab:abl}
+\centering\footnotesize
+\begin{tabular}{@{}L{40mm}L{44mm}@{}}
+\toprule
+比較 & 結果\\
+\midrule
+重新推論間隔 $K=10$ 對 $K=5$ & .766 對 .648\\
+老師安全距離 2、5、8 cm（學生雙臂回合） & .74、.47、.49\\
+修正接觸時間常數後的一輪接管示範 & $+3.7$ 個百分點\\
+安全層關／開（mixG） & 互碰 15／4 回合；成功率 .759／.803\\
+安全層關／開（BiNest） & 互碰 6／6 回合；成功率 .828／.809\\
+輸入解析度 224 對 448 & .828 對 .738\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{與其他改進方法的比較}\label{sec:others}
+表~\ref{tab:others} 為以 BiNest 為起點套用其他方法的結果，各方法皆使用其公開實作，基準為同一評估路徑下的 BiNest。在本任務上，這些方法都未超過以老師示範與接管示範訓練的 BiNest；DSRL 與 $\pi_{\text{RL}}$ 的共同現象是模型對探索雜訊敏感，訓練期成功率隨雜訊下降。
+\begin{table}[t]
+\caption{以 BiNest 為起點套用其他方法（合計成功率）}\label{tab:others}
+\centering\footnotesize
+\begin{tabular}{@{}L{52mm}cc@{}}
+\toprule
+方法 & 結果 & 基準\\
+\midrule
+DSRL~\cite{dsrl}：雜訊空間強化學習 & .57–.69 & .85\\
+$\pi_{\text{RL}}$~\cite{pirl}：流匹配策略的線上微調 & .779 & .873\\
+RECAP~\cite{recap}：優勢條件化 & .781 & .816\\
+Spatial Forcing~\cite{sf}：空間表徵對齊 & .766 & .847\\
+針對疊放事件的額外接管示範 & .756 & .828\\
+針對失敗狀態的額外接管示範 & .763 & .828\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{安全層的實機移植}
+安全層已移植為只依賴 14 維狀態與動作的獨立模組。以 25,000 個模擬控制步重播驗證，其輸出與模擬中的實作相差不超過 $6.6\times10^{-7}$ rad；式~\eqref{eq:qp} 的求解時間第 99 百分位約 17 ms（開發用電腦），低於 33 ms 的控制週期。
+
+\subsection{模擬校準的品質}
+表~\ref{tab:calib} 為校準前後的差異，圖~\ref{fig:exact}–\ref{fig:scat} 為畫面比較。頂部相機的重投影均方根誤差為 2.7 像素，兩個定位標籤在模擬與實機畫面中相差 2 像素以內；重播關節軌跡時，頂部畫面在整個回合中重疊，腕部畫面中的杯子直徑為 57.1 對 56.7 像素。在校準後的任意擺放分布下，老師的成功率為 93–94\%（1600 回合）。
+\begin{table}[t]
+\caption{校準前後模擬與實機的差異}\label{tab:calib}
+\centering\footnotesize
+\begin{tabular}{@{}L{12mm}L{26mm}L{17mm}L{24mm}@{}}
+\toprule
+項目 & 實機量測 & 校準前 & 校準後的驗證\\
+\midrule
+頂部相機 & 較設計位置近 5 cm、高 4 cm & 設計位置 & 重投影誤差 2.7 像素\\
+擺放 & 籃子位置、朝向逐回合變化 & 固定排成一列 & 實機 27 個籃子有 25 個在取樣範圍內\\
+尺寸 & 杯口 58、碗口 92、籃內長 189 mm & 50、80、180 mm & 杯直徑 57.1 對 56.7 像素\\
+色彩 & 飽和；桌布純黑 & 偏白；深灰 & $\gamma\in[1.9,2.5]$\\
+夾取傾角 & 中位數 $42^\circ$ & 42–$52^\circ$ & 一致\\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{figure}[t]
+\centering\includegraphics[width=\columnwidth]{exact_top.jpg}
+\caption{同場景重建。左上：實機；右上：依實測座標重建的模擬；左下：各半疊合；右下：實機畫面加上模擬輪廓線。}\label{fig:exact}
+\end{figure}
+\begin{figure}[t]
+\centering\includegraphics[width=0.78\columnwidth]{pb2sum_wristL.jpg}
+\caption{關節軌跡重播的左腕視角（每列由左至右：實機、模擬、各半疊合）。}\label{fig:wrist}
+\end{figure}
+\begin{figure*}[t]
+\centering\includegraphics[width=0.9\textwidth]{scat_top.jpg}
+\caption{實機（最左欄）與校準後任意擺放分布下的模擬畫面（右三欄）。}\label{fig:scat}
+\end{figure*}
+
+\subsection{實機觀測上的決策}
+以離線重播衡量模型在實機觀測上的決策：把實機示範的 $(\bm{o}_t)$ 經式~\eqref{eq:adapter} 送入模型，檢查輸出的夾爪指令是否在規劃器開始閉合的時刻也開始閉合，以及搬運途中是否維持閉合。僅以模擬資料訓練的 BiNest 為 1/19 與 0.89；加入 6 個實機示範共同訓練~\cite{cotrain} 後為 19/19（未參與訓練的回合 5/5）與 1.00，但其模擬成功率降為 0.772（表~\ref{tab:real}）。少量實機示範即可使模型在實機觀測上做出與規劃器一致的夾取決策；直接混入會降低模擬表現，因此本文改以校準後的模擬重新產生示範。
+\begin{table}[t]
+\caption{實機觀測上的離線重播（8 個實機示範、19 個閉合時刻）}\label{tab:real}
+\centering\footnotesize
+\begin{tabular}{@{}L{33mm}ccc@{}}
+\toprule
+模型 & 夾取時機 & 維持閉合 & 模擬成功率\\
+\midrule
+BiNest（僅模擬資料） & 1/19 & .89 & .847\\
+加入 6 個實機示範 & 19/19 & 1.00 & .772\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{延伸模組}\label{sec:ext}
+下列模組各自在模擬中完成驗證，構成階層式架構與感知輔助的組件；其結果彙整於表~\ref{tab:ext}。
+
+\subsection{具記憶的模仿策略}
+老師為帶有內部階段的狀態機，其動作不是當前觀測的函數。以狀態觀測 $\bm{o}_t\in\R^{163}$ 訓練的無記憶多層感知器成功率為 0；改以 LSTM（$2\times400$）在長度 10 的序列窗上做行為複製~\cite{robomimic}，
+\begin{equation}
+\min_\phi\ \mathbb{E}\sum_{t}\Big(\|\bm{a}^{\text{arm}}_t-\hat{\bm{a}}^{\text{arm}}_t\|^2+w_g\,\mathrm{BCE}(g_t,\hat g_t)\Big),
+\end{equation}
+並以 DAgger~\cite{dagger} 迭代：第 $n$ 輪的執行策略為混合 $\pi^{\text{mix}}_n=\beta_n\pi^{\star}+(1-\beta_n)\pi_\phi$，$\beta_n=0.5\cdot0.7^{n}$，所有造訪的狀態皆以老師動作 $\pi^{\star}(\bm{o}_t)$ 標註後併入資料集。提高開合切換前後 $\pm8$ 步的夾爪損失權重（5 倍）可把切換附近的夾爪準確率由 0.75 提高到 0.88。
+
+\subsection{有界殘差強化學習}
+凍結上述策略 $\pi^{\text{BC}}$，以 PPO~\cite{ppo} 學習有界修正~\cite{resip,decorator}：
+\begin{equation}
+\bm{a}_t=\bm{a}^{\text{BC}}_t+\alpha_r\,\bm{m}\odot\pi_\psi(\bm{o}_t,\bm{a}^{\text{BC}}_t),\qquad \alpha_r=0.5,
+\end{equation}
+$\bm{m}$ 遮蔽夾爪維度（開合由 $\pi^{\text{BC}}$ 決定）；$\pi_\psi$ 的輸出層初始化為零、初始標準差 0.1，使訓練起點等同 $\pi^{\text{BC}}$。獎勵只含成功與一次性里程碑（$\gamma=0.998$），不加每步稠密項，以免策略以延長回合換取獎勵。$\pi_\psi$ 以截斷的代理目標訓練：
+\begin{equation}
+\mathcal{L}^{\text{clip}}(\psi)=\mathbb{E}_t\Big[\min\big(\varrho_t\hat A_t,\ \operatorname{clip}(\varrho_t,1-\epsilon_c,1+\epsilon_c)\hat A_t\big)\Big],
+\end{equation}
+$\varrho_t=\pi_\psi(\bm{a}_t|\bm{o}_t)/\pi_{\psi_{\text{old}}}(\bm{a}_t|\bm{o}_t)$、$\hat A_t$ 為廣義優勢估計；學習率依 KL 目標 0.005 自適應調整。訓練採 8 節點分散式 PPO，每節點 16,384 個平行環境。離策略的 FastSAC 殘差在同一設定下未帶來增益。
+
+\subsection{示範中途重置的課程}
+為緩解長時程稀疏獎勵，重置時以機率 $f=0.5$ 把環境還原到成功示範中途的快照~\cite{demostart}。快照依「距離成功尚餘步數」分桶 $b=\lfloor(t_{\text{succ}}-t)/250\rfloor$；前緣 $F$ 自 $b=0$ 開始，當自前緣桶出發的回合成功率達 0.6（至少 256 回合）時 $F\gets F+1$。取樣分布為
+\begin{equation}
+P(b)=\tfrac12\,\mathbf{1}[b=F]+\tfrac12\cdot\tfrac{1}{F+1}\,\mathbf{1}[b\le F].
+\end{equation}
+
+\subsection{語言任務規劃器}
+階層式架構的高階為視覺語言模型：輸入頂部影像與指令，輸出結構化的場景解析、目標配對與分步計畫。以 Isaac Lab 自動標註的 3,840 個隨機場景與 1,536 張執行中途快照（約 1.9 萬筆樣本，正解由模擬狀態計算）對 Qwen3-VL~\cite{qwen} 做低秩調適~\cite{lora}：$W=W_0+BA$，只訓練 $A,B$。
+
+\textbf{任務分配。}兩組配對與兩隻手臂的分配為 $2\times2$ 指派問題：
+\begin{equation}
+\varsigma^{\ast}=\argmin_{\varsigma\in S_2}\sum_{k=1}^{2}\Big(\big\|\bm{p}^{\varsigma(k)}_{\text{ee}}-\bm{c}_{i_k}\big\|+\lambda_u\mathbf{1}_{\text{unreach}}-\hat P_{\text{succ}}\big(\varsigma(k),\bm{c}_{i_k}\big)\Big),\label{eq:assign}
+\end{equation}
+$\hat P_{\text{succ}}$ 為由模擬統計的「位置對成功率」查表，$\mathbf{1}_{\text{unreach}}$ 表示物件在該手臂的可達範圍之外。
+
+\textbf{閉環驗證。}演算法~\ref{alg:verify} 為高階的執行迴圈：每步執行後手臂退至拍攝姿勢，規劃器重新解析影像並比對計畫；物件仍直立但未到位時重新下達同一配對，至多兩次。
+\begin{algorithm}[t]
+\caption{階層式閉環執行}\label{alg:verify}
+\begin{algorithmic}[1]
+\Require 指令 $\ell$、規劃器 $\Psi$、低階策略 $\pi$
+\State $(\mathcal{G},\text{計畫})\gets\Psi(I^{\text{top}},\ell)$
+\For{計畫中的每個步驟 $(i,j)$}
+\State $n\gets0$
+\Repeat
+\State 以式~\eqref{eq:assign} 分配手臂，執行 $\pi$，手臂退至拍攝姿勢
+\State 以 $\Psi(I^{\text{top}},\ell)$ 重新解析場景；$n\gets n+1$
+\Until{物件 $i$ 已在籃 $j$ 中，或 $n>2$，或物件傾倒}
+\If{物件傾倒} 標記為需扶正 \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{頂部影像定位}
+狀態策略所需的物件與籃子位置由頂部彩色影像估計，不使用深度。影像先做實例分割；對物件 $i$ 的遮罩取其底部中心像素 $\bm{u}_i$，以已校準的內外參 $(K,R_c,\bm{c})$ 求像素射線與已知桌面 $z=z_t$ 的交點：
+\begin{equation}
+\bm{d}_i=R_cK^{-1}\tilde{\bm{u}}_i,\qquad \hat{\bm{p}}_i=\bm{c}+\frac{z_t-c_z}{d_{i,z}}\,\bm{d}_i ,
+\end{equation}
+籃子朝向取其遮罩的最小外接矩形。杯與碗旋轉對稱且位於已知平面，因此只需平面位置與是否傾倒，不必估計完整的六自由度位姿。
+
+\subsection{合成定位雜訊模型}
+為在不渲染影像的情況下訓練使用頂部定位的狀態策略，以合成誤差模型取代感知。物件 $i$ 的估計位置為
+\begin{equation}
+\hat{\bm{p}}_{i,k}=\bm{p}_{i,k}+\bm{b}_i+\bm{n}_{i,k},\quad \bm{n}_{i,k}=\rho\,\bm{n}_{i,k-1}+\sqrt{1-\rho^2}\,\sigma_i\bm{w}_k,
+\end{equation}
+$\bm{w}_k\sim\mathcal{N}(0,\operatorname{diag}(1,1,0.6^2))$、$\rho=0.7$、每回合取樣 $\sigma_i\sim\mathcal{U}(0.5,1.5)$ cm 與 $\bm{b}_i\sim\mathcal{N}(0,(0.5\ \text{cm})^2I)$；估計值以 10 Hz 更新，手臂位於物件上方時以機率 0.6 捨棄該次更新，並以每步 0.004 的機率凍結 15–60 步；被夾持的物件以正向運動學跟隨夾墊。以此模型取代感知時，下游成功率在兩組雜訊強度下為 81.3\% 與 78.7\%，渲染後的感知流程為 77.3\%。
+
+\subsection{夾爪觸發護盾}
+狀態策略的失敗集中於夾爪的二元決策。令 $z_t$ 為策略的夾爪輸出（負值為閉合），部署時以偏置修正：未夾持時若 $z_t<b_g$ 即閉合；容器位於目標附近（水平 5 cm、垂直 8 cm 內）時若 $z_t>-b_r$ 即張開，$b_g=b_r=0.6$。此規則只使用可部署的訊號。
+
+\subsection{手臂遮蔽的補全}
+頂部影像中物件常被手臂遮蔽。對被遮蔽的像素 $\bm{u}$，以已知的物件網格與位姿 $T_i(t)$ 求其對應的物體表面點，轉到物體座標後查詢過去時刻 $t'$ 的畫面~\cite{d4rt}：
+\begin{equation}
+\bm{X}=T_i(t)^{-1}\,\pi^{-1}(\bm{u},d_t),\qquad \bm{u}'=\pi\big(T_i(t')\bm{X}\big),
+\end{equation}
+若 $I_{t'}(\bm{u}')$ 處為同一物件、深度一致且未被手臂遮蔽，則 $\hat I_t(\bm{u})\gets I_{t'}(\bm{u}')$；手臂區域由運動學投影得到。另以物件為中心、世界座標對齊的 2 mm 體素表面圖累積顏色，使記憶跨越整個回合。
+
+\begin{table}[t]
+\caption{延伸模組的結果（模擬）}\label{tab:ext}
+\centering\footnotesize
+\begin{tabular}{@{}L{25mm}L{58mm}@{}}
+\toprule
+模組 & 結果\\
+\midrule
+零空間扶正 & 示範腳本成功率 30.3\% $\to$ 54.3\%\\
+具記憶的模仿策略 & 無記憶 0\%；LSTM 加 DAgger 三輪 32.1\%\\
+有界殘差 PPO & 32.1\% $\to$ 87.2\%（單組 94.2\%、雙組 86.0\%）\\
+中途重置課程 & 同訓練量下 27.1\% $\to$ 38.1\%\\
+語言任務規劃器 & 3,257 筆保留測試的計畫完全正確率 6.3\% $\to$ 98.8\%；失敗偵測率 99.0\%；延遲 0.63 秒（H100）\\
+合成定位雜訊 & 下游成功率 78.7–81.3\%，渲染感知 77.3\%\\
+夾爪觸發護盾 & 42–46\% $\to$ 61.9\%\\
+學生網路容量 & LSTM $512\times2$ 26.1\%；$1024\times3$ 36.1\%\\
+遮蔽補全 & 被遮物件像素正確率：影像修補 49.3\%、二維記憶 75.2\%、反向查詢 85.3\%、加表面圖 90.1\%\\
+策略護盾 & 互碰回合 3/64 $\to$ 1/64\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{限制}
+第一，本文的實機結果為離線重播；模型在實機上閉迴路執行的成功率尚待量測，實機關節的追蹤誤差約為模擬的 3.5 至 4 倍，其影響亦未評估。第二，腕部相機的視角在作業姿勢下仍有 7–12 像素的偏移。第三，杯子的套疊為學生最弱的類別（4/22），受限於影像解析度與開迴路的動作序列。第四，物件尺寸為影像估計值，籃子的寬度與壁高無法由斜視角分離。第五，以校準後模擬（1600 個老師示範與接管示範）訓練的新一版模型尚在評估。
+
+\section{結論}
+BiNest 以單一視覺語言動作模型完成語言指定的雙臂杯碗整理。其表現來自三個部分：針對五軸手臂、套疊精度與共用空間而設計的老師規劃器；讓老師由學生的狀態接手的資料蒐集；以及只靠少量實機示範即可辨識並修正的模擬。在模擬中 BiNest 的成功率為 0.847、互碰比例 2.5\%；時空協調器把老師的完成時間縮短 35\%；閉迴路套疊把杯套杯的示範成功率提高到 0.94；校準後的模擬與實機畫面可逐格重疊。
+
+\begin{thebibliography}{00}\footnotesize
+\bibitem{pi0} K. Black, N. Brown, D. Driess \emph{et al.}, ``$\pi_0$: A vision-language-action flow model for general robot control,'' arXiv:2410.24164, 2024.
+\bibitem{pi05} Physical Intelligence, K. Black, N. Brown \emph{et al.}, ``$\pi_{0.5}$: a vision-language-action model with open-world generalization,'' arXiv:2504.16054, 2025.
+\bibitem{paligemma} L. Beyer, A. Steiner, A. S. Pinto \emph{et al.}, ``PaliGemma: A versatile 3B VLM for transfer,'' arXiv:2407.07726, 2024.
+\bibitem{flow} Y. Lipman, R. T. Q. Chen, H. Ben-Hamu \emph{et al.}, ``Flow matching for generative modeling,'' arXiv:2210.02747, 2022.
+\bibitem{act} T. Zhao, V. Kumar, S. Levine, and C. Finn, ``Learning fine-grained bimanual manipulation with low-cost hardware,'' in \emph{Proc. RSS}, 2023.
+\bibitem{groot} NVIDIA, J. Bjorck \emph{et al.}, ``GR00T N1: An open foundation model for generalist humanoid robots,'' arXiv:2503.14734, 2025.
+\bibitem{hirobot} L. X. Shi, B. Ichter, M. Equi \emph{et al.}, ``Hi Robot: Open-ended instruction following with hierarchical vision-language-action models,'' arXiv:2502.19417, 2025.
+\bibitem{dagger} S. Ross, G. Gordon, and J. A. Bagnell, ``A reduction of imitation learning and structured prediction to no-regret online learning,'' in \emph{Proc. AISTATS}, 2011.
+\bibitem{dart} M. Laskey, J. Lee, R. Fox, A. Dragan, and K. Goldberg, ``DART: Noise injection for robust imitation learning,'' in \emph{Proc. CoRL}, 2017.
+\bibitem{robomimic} A. Mandlekar, D. Xu, J. Wong \emph{et al.}, ``What matters in learning from offline human demonstrations for robot manipulation,'' arXiv:2108.03298, 2021.
+\bibitem{resip} L. Ankile, A. Simeonov, I. Shenfeld \emph{et al.}, ``From imitation to refinement -- residual RL for precise assembly,'' arXiv:2407.16677, 2024.
+\bibitem{decorator} X. Yuan, T. Mu, S. Tao \emph{et al.}, ``Policy Decorator: Model-agnostic online refinement for large policy model,'' arXiv:2412.13630, 2024.
+\bibitem{demostart} M. Bauza, J. E. Chen, V. Dalibard \emph{et al.}, ``DemoStart: Demonstration-led auto-curriculum applied to sim-to-real with multi-fingered robots,'' arXiv:2409.06613, 2024.
+\bibitem{erdmann} M. Erdmann and T. Lozano-P\'erez, ``On multiple moving objects,'' \emph{Algorithmica}, vol. 2, 1987.
+\bibitem{kimmel} A. Kimmel and K. Bekris, ``Scheduling pick-and-place tasks for dual-arm manipulators using incremental search on coordination diagrams,'' in \emph{ICAPS PlanRob Workshop}, 2016.
+\bibitem{mainprice} J. Mainprice and D. Berenson, ``Human-robot collaborative manipulation planning using early prediction of human motion,'' in \emph{Proc. IROS}, 2013.
+\bibitem{lishah} S. Li and J. Shah, ``Safe and efficient high dimensional motion planning in space-time with time parameterized prediction,'' in \emph{Proc. ICRA}, 2019.
+\bibitem{stap} J. Flowers, M. Faroni, G. Wiens \emph{et al.}, ``Spatio-temporal avoidance of predicted occupancy in human-robot collaboration,'' arXiv:2307.03909, 2023.
+\bibitem{stac} W. Guo, Z. Kingston, K. Hang, and L. Kavraki, ``Efficient multi-robot motion planning for manifold-constrained manipulators by randomized scheduling and informed path generation,'' arXiv:2412.00366, 2024.
+\bibitem{modap} K. Gao, Z. Ye, D. Zhang \emph{et al.}, ``Toward holistic planning and control optimization for dual-arm rearrangement,'' arXiv:2404.06758, 2024.
+\bibitem{toppra} H. Pham and Q.-C. Pham, ``A new approach to time-optimal path parameterization based on reachability analysis,'' \emph{IEEE Trans. Robot.}, vol. 34, no. 3, 2018.
+\bibitem{apexmr} P. Huang, R. Liu, S. Aggarwal \emph{et al.}, ``APEX-MR: Multi-robot asynchronous planning and execution for cooperative assembly,'' arXiv:2503.15836, 2025.
+\bibitem{cap} M. \v{C}\'ap, P. Nov\'ak, A. Kleiner, and M. Seleck\'y, ``Prioritized planning algorithms for trajectory coordination of multiple mobile robots,'' \emph{IEEE Trans. Autom. Sci. Eng.}, vol. 12, no. 3, 2015.
+\bibitem{sipp} M. Phillips and M. Likhachev, ``SIPP: Safe interval path planning for dynamic environments,'' in \emph{Proc. ICRA}, 2011.
+\bibitem{pbs} H. Ma, D. Harabor, P. Stuckey, J. Li, and S. Koenig, ``Searching with consistent prioritization for multi-agent path finding,'' in \emph{Proc. AAAI}, 2019.
+\bibitem{kant} K. Kant and S. Zucker, ``Toward efficient trajectory planning: The path-velocity decomposition,'' \emph{Int. J. Robot. Res.}, vol. 5, no. 3, 1986.
+\bibitem{ames} A. Ames, X. Xu, J. Grizzle, and P. Tabuada, ``Control barrier function based quadratic programs for safety critical systems,'' \emph{IEEE Trans. Autom. Control}, vol. 62, no. 8, 2017.
+\bibitem{vlsa} S. Hu, Z. Liu, S. Liu \emph{et al.}, ``VLSA: Vision-language-action models with plug-and-play safety constraint layer,'' arXiv:2512.11891, 2025.
+\bibitem{pacs} R. R\"omer, J. Balletshofer, J. Thumm \emph{et al.}, ``From demonstrations to safe deployment: Path-consistent safety filtering for diffusion policies,'' arXiv:2511.06385, 2025.
+\bibitem{safebimanual} H. Deng, W. Guo, Q. Wang \emph{et al.}, ``SafeBimanual: Diffusion-based trajectory optimization for safe bimanual manipulation,'' arXiv:2508.18268, 2025.
+\bibitem{tobin} J. Tobin, R. Fong, A. Ray \emph{et al.}, ``Domain randomization for transferring deep neural networks from simulation to the real world,'' in \emph{Proc. IROS}, 2017.
+\bibitem{cotrain} A. Maddukuri, Z. Jiang, L. Y. Chen \emph{et al.}, ``Sim-and-real co-training: A simple recipe for vision-based robotic manipulation,'' arXiv:2503.24361, 2025.
+\bibitem{lin} T. Lin, K. Sachdev, L. Fan \emph{et al.}, ``Sim-to-real reinforcement learning for vision-based dexterous manipulation on humanoids,'' arXiv:2502.20396, 2025.
+\bibitem{dextrah} R. Singh, A. Allshire, A. Handa \emph{et al.}, ``DextrAH-RGB: Visuomotor policies to grasp anything with dexterous hands,'' arXiv:2412.01791, 2024.
+\bibitem{dsrl} A. Wagenmaker, M. Nakamoto, Y. Zhang \emph{et al.}, ``Steering your diffusion policy with latent space reinforcement learning,'' arXiv:2506.15799, 2025.
+\bibitem{pirl} K. Chen, Z. Liu, T. Zhang \emph{et al.}, ``$\pi_{\text{RL}}$: Online RL fine-tuning for flow-based vision-language-action models,'' arXiv:2510.25889, 2025.
+\bibitem{recap} Physical Intelligence, A. Amin, R. Aniceto \emph{et al.}, ``$\pi^{*}_{0.6}$: a VLA that learns from experience,'' arXiv:2511.14759, 2025.
+\bibitem{sf} F. Li, W. Song, H. Zhao \emph{et al.}, ``Spatial Forcing: Implicit spatial representation alignment for vision-language-action model,'' arXiv:2510.12276, 2025.
+\bibitem{aimbot} Y. Dai, J. Lee, Y. Zhang \emph{et al.}, ``AimBot: A simple auxiliary visual cue to enhance spatial awareness of visuomotor policies,'' arXiv:2508.08113, 2025.
+\bibitem{howell} L. L. Howell, \emph{Compliant Mechanisms}. Wiley, 2001.
+\bibitem{flash} T. Flash and N. Hogan, ``The coordination of arm movements: An experimentally confirmed mathematical model,'' \emph{J. Neurosci.}, vol. 5, no. 7, 1985.
+\bibitem{orbit} M. Mittal, C. Yu, Q. Yu \emph{et al.}, ``Orbit: A unified simulation framework for interactive robot learning environments,'' \emph{IEEE Robot. Autom. Lett.}, vol. 8, no. 6, 2023.
+\bibitem{mujoco} E. Todorov, T. Erez, and Y. Tassa, ``MuJoCo: A physics engine for model-based control,'' in \emph{Proc. IROS}, 2012.
+\bibitem{osqp} B. Stellato, G. Banjac, P. Goulart, A. Bemporad, and S. Boyd, ``OSQP: An operator splitting solver for quadratic programs,'' \emph{Math. Program. Comput.}, vol. 12, 2020.
+\bibitem{ppo} J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, ``Proximal policy optimization algorithms,'' arXiv:1707.06347, 2017.
+\bibitem{qwen} Qwen Team, ``Qwen3-VL,'' Hugging Face model card, 2025.
+\bibitem{lora} E. J. Hu, Y. Shen, P. Wallis \emph{et al.}, ``LoRA: Low-rank adaptation of large language models,'' arXiv:2106.09685, 2021.
+\bibitem{d4rt} C. Zhang, G. Le Moing, S. Koppula \emph{et al.}, ``Efficiently reconstructing dynamic scenes one D4RT at a time,'' arXiv:2512.08924, 2025.
+\end{thebibliography}
+\end{document}
