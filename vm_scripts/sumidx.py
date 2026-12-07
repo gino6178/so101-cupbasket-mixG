@@ -1,0 +1,1 @@
+import sys,json; L=[json.loads(l) for l in sys.stdin]; import numpy as np; print(len(L), "ok", sum(x["ok"] for x in L), "T", round(np.mean([x["t"] for x in L]),2), "gap", min(x.get("min_gap_mm",99) for x in L))

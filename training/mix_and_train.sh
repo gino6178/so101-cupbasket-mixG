@@ -2,13 +2,13 @@
 # mix_and_train.sh: build the mixS training set from LeRobot parts and fine-tune pi0.5 from mixH.
 # Same steps and settings as the run that produced mixS (as_run/pipe2.sh, stages 3-4), with the paths as variables.
 #
-#   OPENPI=~/openpi VLA=~/so101-v4-handoff/sim/vla OLD=~/parts_old NEW=~/parts_new REAL=~/parts/real8 \
+#   OPENPI=~/openpi VLA=<this repo>/sim/vla OLD=~/parts_old NEW=~/parts_new REAL=~/parts/real8 \
 #   BASE=~/mixH/5999 WORK=/mnt/ssd bash mix_and_train.sh
 #
 # Needs openpi at commit 215abfb with the SO-101 config + config_coord.py appended (see README.md).
 set -e
 OPENPI=${OPENPI:?openpi checkout}
-VLA=${VLA:?so101-v4-handoff/sim/vla (merge_lerobot.py)}
+VLA=${VLA:?sim/vla of this repo (merge_lerobot.py)}
 OLD=${OLD:?folder with the old sim LeRobot parts}
 NEW=${NEW:?folder with the new sim LeRobot parts (real-look teacher + takeover)}
 REAL=${REAL:?LeRobot part made from the converted real episodes}

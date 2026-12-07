@@ -47,6 +47,22 @@ mixS 是從 mixH 繼續訓練的，放在 Release [`v3-mixS`](../../releases/tag
 - **疊杯還是不行**：兩個杯子進同一個籃子，22 回合只成功 3 回合。
 - 以上是模擬和離線重播的結果，**mixS 還沒有在實機上閉迴路測過**。
 
+## 程式碼
+
+除了模型，這個 repo 也放了整個專案的程式。都是從訓練機上原樣複製的，路徑裡的使用者名稱改成了 `USER`。
+
+| 資料夾 | 內容 |
+|---|---|
+| [`training/`](training/) | mixS 的訓練：openpi 的修改與設定、資料混合與啟動腳本、實機回合的換算。 |
+| [`sim/`](sim/) | 模擬、老師（規劃器與雙臂協調器）、示範錄製、資料轉檔、推論伺服器。 |
+| [`real_tools/`](real_tools/) | 12/6 拿到實機資料後寫的工具：讓模擬像實機的修改與參數、離線重播與統計。 |
+| [`vm_scripts/`](vm_scripts/) | 訓練機上所有的啟動、評估、統計腳本，包含試過但沒採用的方法。是工作過程的原始紀錄，沒有整理過。 |
+| [`aegis_real/`](aegis_real/) | 實機用的雙臂防碰過濾器（下面有說明）。 |
+| `real_adapter.py` | 實機和模型之間的數值換算（下面有說明）。 |
+
+- **來源**：模擬場景、規劃器、錄製與轉檔流程、openpi 的 SO-101 基礎設定，底子是同事的公開 repo [yu9bryan/so101-v4-handoff](https://github.com/yu9bryan/so101-v4-handoff)。哪些檔案是我們新增或改過的，列在 [`sim/README.md`](sim/README.md)。
+- **沒有放的東西**：訓練資料（約 90 GB）、實機錄影、手臂與場景的 3D 模型檔（在同事的 repo）。所以這些程式不能下載後直接執行，各資料夾的 README 有寫還需要什麼。
+
 ## 上一版：mixH（12/1）
 
 mixH 是在 mixG 之上再加一輪 DAgger 訓練出來的，放在 Release [`v2-mixH`](../../releases/tag/v2-mixH)。

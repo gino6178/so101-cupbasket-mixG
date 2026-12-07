@@ -1,0 +1,211 @@
+diff --git a/scripts/train.py b/scripts/train.py
+index 5d28941..21cbe5b 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -1,4 +1,5 @@
+ import dataclasses
++import os
+ import functools
+ import logging
+ import platform
+@@ -227,11 +228,18 @@ def main(config: _config.TrainConfig):
+     logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
+ 
+     # Log images from first batch to sanity check.
+-    images_to_log = [
+-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
+-        for i in range(min(5, len(next(iter(batch[0].images.values())))))
+-    ]
+-    wandb.log({"camera_views": images_to_log}, step=0)
++    if os.environ.get("NV_TOP_RES"):  # nvcomp-hires: image sizes differ per camera
++        from PIL import Image as _Im
++        _d = os.environ.get("NV_IMG_DUMP", os.path.expanduser("~/hib")); os.makedirs(_d, exist_ok=True)
++        for _k, _v in batch[0].images.items():
++            for _i in range(min(8, len(_v))):
++                _Im.fromarray(np.asarray((np.array(_v[_i], np.float32) + 1) * 127.5).clip(0, 255).astype(np.uint8)).save(f"{_d}/{_k}_{_i}.png")
++    else:
++        images_to_log = [
++            wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
++            for i in range(min(5, len(next(iter(batch[0].images.values())))))
++        ]
++        wandb.log({"camera_views": images_to_log}, step=0)
+ 
+     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
+     jax.block_until_ready(train_state)
+diff --git a/src/openpi/models/model.py b/src/openpi/models/model.py
+index 29618b4..2997900 100644
+--- a/src/openpi/models/model.py
++++ b/src/openpi/models/model.py
+@@ -1,5 +1,6 @@
+ import abc
+ from collections.abc import Sequence
++import os  # nvcomp-hires
+ import dataclasses
+ import enum
+ import logging
+@@ -161,9 +162,12 @@ def preprocess_observation(
+     out_images = {}
+     for key in image_keys:
+         image = observation.images[key]
+-        if image.shape[1:3] != image_resolution:
+-            logger.info(f"Resizing image {key} from {image.shape[1:3]} to {image_resolution}")
+-            image = image_tools.resize_with_pad(image, *image_resolution)
++        res_ = image_resolution  # nvcomp-hires: base_0_rgb at NV_TOP_RES=<H>x<W>
++        if key == "base_0_rgb" and os.environ.get("NV_TOP_RES"):
++            res_ = tuple(int(v) for v in os.environ["NV_TOP_RES"].split("x"))
++        if tuple(image.shape[1:3]) != tuple(res_):
++            logger.info(f"Resizing image {key} from {image.shape[1:3]} to {res_}")
++            image = image_tools.resize_with_pad(image, *res_)
+ 
+         if train:
+             # Convert from [-1, 1] to [0, 1] for augmax.
+diff --git a/src/openpi/models/siglip.py b/src/openpi/models/siglip.py
+index c74c99e..ac29107 100644
+--- a/src/openpi/models/siglip.py
++++ b/src/openpi/models/siglip.py
+@@ -16,6 +16,8 @@
+ 
+ from collections.abc import Sequence
+ 
++import os  # nvcomp-hires
++import jax as _nv_jax  # nvcomp-hires
+ import flax.linen as nn
+ import jax
+ import jax.numpy as jnp
+@@ -38,6 +40,11 @@ def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=jnp.float32):
+ 
+ 
+ def get_posemb(self, typ, seqshape, width, name, dtype=jnp.float32):
++    if typ == "learn" and os.environ.get("NV_TOP_RES") and int(np.prod(seqshape)) != 256:  # nvcomp-hires
++        # the checkpoint's 16 x 16 grid (224 px), bilinearly resampled to this image's patch grid
++        pe = self.param(name, nn.initializers.normal(stddev=1 / np.sqrt(width)), (1, 256, width), dtype)
++        pe = _nv_jax.image.resize(pe.reshape(1, 16, 16, width), (1, int(seqshape[0]), int(seqshape[1]), width), "bilinear")
++        return pe.reshape(1, int(np.prod(seqshape)), width)
+     if typ == "learn":
+         return self.param(
+             name,
+diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
+index 4ca47e1..c720701 100644
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -987,3 +987,85 @@ def get_config(config_name: str) -> TrainConfig:
+         raise ValueError(f"Config '{config_name}' not found.{closest_str}")
+ 
+     return _CONFIGS_DICT[config_name]
++
++
++# ---------------------------------------------------------------- bimanual SO-101 cup / bowl -> basket (appended)
++from openpi.policies import so101_policy  # noqa: E402
++
++
++@dataclasses.dataclass(frozen=True)
++class LeRobotSO101DataConfig(DataConfigFactory):
++    """LeRobot dataset from sim/vla/convert_to_lerobot.py (+ real teleop episodes in the same layout). Arm joints are
++    trained as deltas to the current state, grippers stay absolute (as Aloha); the prompt comes from each frame's task."""
++
++    use_delta_joint_actions: bool = True
++    slide: bool = False  # 14-dim V4 layout: 12 arm dims + left / right slide carriage (convert_to_lerobot.py --slide)
++
++    @override
++    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
++        repack = _transforms.Group(inputs=[_transforms.RepackTransform({
++            "images": {"top": "observation.images.top", "wrist_left": "observation.images.wrist_left",
++                       "wrist_right": "observation.images.wrist_right"},
++            "state": "observation.state",
++            "actions": "action",
++            "prompt": "prompt",
++        })])
++        n = 14 if self.slide else 12
++        data_transforms = _transforms.Group(inputs=[so101_policy.SO101Inputs()],
++                                            outputs=[so101_policy.SO101Outputs(action_dim=n)])
++        if self.use_delta_joint_actions:
++            # arm joints + slides as deltas to the current state, grippers absolute
++            mask = _transforms.make_bool_mask(5, -1, 5, -1, 2) if self.slide else _transforms.make_bool_mask(5, -1, 5, -1)
++            data_transforms = data_transforms.push(inputs=[_transforms.DeltaActions(mask)],
++                                                   outputs=[_transforms.AbsoluteActions(mask)])
++        model_transforms = ModelTransformFactory()(model_config)
++        return dataclasses.replace(self.create_base_config(assets_dirs, model_config), repack_transforms=repack,
++                                   data_transforms=data_transforms, model_transforms=model_transforms,
++                                   action_sequence_keys=("action",))
++
++
++_CONFIGS.append(TrainConfig(
++    name="pi05_so101_cupbasket",
++    model=pi0_config.Pi0Config(pi05=True, action_horizon=30),  # 1 s of 30 Hz targets per chunk
++    data=LeRobotSO101DataConfig(repo_id="so101_cupbasket_sim", base_config=DataConfig(prompt_from_task=True)),
++    weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
++    num_train_steps=30_000,
++    batch_size=128,
++    num_workers=32,  # AV1 video decoding: 2 workers starve 8 A100s
++    fsdp_devices=8,  # A100 40 GB: the pi0.5 train state (params + Adam + EMA ~50 GB) must be sharded over the 8 GPUs
++    save_interval=2_500,
++    keep_period=None,  # VM disk: keep only the latest checkpoint (a pi0.5 train state is tens of GB)
++    log_interval=100,
++))
++# V4 collection (sim/mj planner on Isaac physics, slide-rail arms, soft Fin-Ray blades, D435): 14-dim state / action
++_CONFIGS.append(dataclasses.replace(
++    _CONFIGS[-1], name="pi05_so101_cupbasket_slide",
++    save_interval=1_000,  # user 11/23: more checkpoints (~32 min at 1.9 s/step); pulled hourly for offline evaluation
++    data=LeRobotSO101DataConfig(repo_id="so101_cupbasket_v4", slide=True, base_config=DataConfig(prompt_from_task=True))))
++_CONFIGS_DICT = {c.name: c for c in _CONFIGS}
++
++# ---------------------------------------------------------------- nvcomp 11/26: distill the coordinator into pi0.5
++# Fine-tune the colleague's pi05_so101_cupbasket_slide step-29999 params on coordinator demos (both arms at once),
++# one H100 (no FSDP, no EMA), the colleague's norm stats kept (same action normalization as the baseline).
++import os as _os  # noqa: E402
++
++_NV_CK = _os.environ.get("NV_BASE_CK", "/home/USER/v4w/ckpt/29999")
++_NV_REPO = _os.environ.get("NV_REPO", "so101_coord_v1")
++_NV_STEPS = int(_os.environ.get("NV_STEPS", "8000"))
++_CONFIGS.append(dataclasses.replace(
++    _CONFIGS_DICT["pi05_so101_cupbasket_slide"], name="pi05_so101_coord",
++    data=LeRobotSO101DataConfig(repo_id=_NV_REPO, slide=True,
++                                assets=AssetsConfig(assets_dir=f"{_NV_CK}/assets", asset_id=_os.environ.get("NV_ASSET", "so101_cupbasket_v4")),
++                                base_config=DataConfig(prompt_from_task=True)),
++    weight_loader=weight_loaders.CheckpointWeightLoader(f"{_NV_CK}/params"),
++    num_train_steps=_NV_STEPS,
++    batch_size=int(_os.environ.get("NV_BATCH", "32")),
++    fsdp_devices=int(_os.environ.get("NV_FSDP", "1")),
++    num_workers=int(_os.environ.get("NV_WORKERS", "16")),
++    ema_decay=None,
++    lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=min(300, _NV_STEPS // 4), peak_lr=float(_os.environ.get("NV_LR", "1e-5")),
++                                               decay_steps=_NV_STEPS, decay_lr=1e-6),
++    save_interval=1_000,
++    keep_period=None,
++))
++_CONFIGS_DICT = {c.name: c for c in _CONFIGS}
+diff --git a/src/openpi/transforms.py b/src/openpi/transforms.py
+index 272375e..8dc676a 100644
+--- a/src/openpi/transforms.py
++++ b/src/openpi/transforms.py
+@@ -1,4 +1,5 @@
+ from collections.abc import Callable, Mapping, Sequence
++import os  # nvcomp-hires
+ import dataclasses
+ import re
+ from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
+@@ -187,7 +188,23 @@ class ResizeImages(DataTransformFn):
+     width: int
+ 
+     def __call__(self, data: DataDict) -> DataDict:
+-        data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
++        if not os.environ.get("NV_TOP_RES"):  # nvcomp-hires
++            data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
++            return data
++        th, tw = (int(v) for v in os.environ["NV_TOP_RES"].split("x"))
++        x0, x1 = (float(v) for v in os.environ.get("NV_TOP_CROP", "0.185,0.828").split(","))
++        out = {}
++        for k, v in data["image"].items():
++            if k != "base_0_rgb":
++                out[k] = image_tools.resize_with_pad(v, self.height, self.width)
++                continue
++            v = np.asarray(v)
++            h, w = v.shape[-3], v.shape[-2]
++            if w / h > 1.05 * tw / th:  # a full (16:9) frame: keep the workspace window, full height
++                a, b = int(round(x0 * w)), int(round(x1 * w))
++                v = v[..., :, a:b, :]
++            out[k] = image_tools.resize_with_pad(v, th, tw)
++        data["image"] = out
+         return data
+ 
+ 
