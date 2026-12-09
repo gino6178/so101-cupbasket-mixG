@@ -60,6 +60,8 @@ mixS 是從 mixH 繼續訓練的，放在 Release [`v3-mixS`](../../releases/tag
 | [`aegis_real/`](aegis_real/) | 實機用的雙臂防碰過濾器（下面有說明）。 |
 | `real_adapter.py` | 實機和模型之間的數值換算（下面有說明）。 |
 | [`docs/`](docs/) | 12/6 寫的報告與決賽簡報（PDF、PPTX）和它們的原始檔。寫在 mixS 完成之前，不含 mixS 的成績。 |
+| [`reallike/`](reallike/) | 12/7 真機化模擬（伺服延遲、非同步推論、籃內已有物品）、夾爪張開修正，以及 mixT / mixU 的訓練流程與成績。 |
+| [`cupstack/`](cupstack/) | 12/8 杯疊杯：以最終姿態判定的評估、對準誤差容許度掃描、手腕相機估偏移實驗、MuJoCo 插入測試。 |
 
 - **來源**：模擬場景、規劃器、錄製與轉檔流程、openpi 的 SO-101 基礎設定，底子是同事的公開 repo [yu9bryan/so101-v4-handoff](https://github.com/yu9bryan/so101-v4-handoff)。哪些檔案是我們新增或改過的，列在 [`sim/README.md`](sim/README.md)。
 - **沒有放的東西**：訓練資料（約 90 GB）、實機錄影、手臂與場景的 3D 模型檔（在同事的 repo）。所以這些程式不能下載後直接執行，各資料夾的 README 有寫還需要什麼。
